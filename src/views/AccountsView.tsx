@@ -58,19 +58,19 @@ export function AccountsView() {
 
   return (
     <div className="animate-fade-in space-y-4">
-      <div className="flex items-center justify-between gap-3">
-        <div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
           <h2 className="text-lg font-bold text-slate-900 dark:text-slate-50">
             CODM Accounts
           </h2>
-          <p className="tabular-nums text-xs text-slate-500 dark:text-slate-400">
+          <p className="tabular-nums break-words text-xs text-slate-500 dark:text-slate-400">
             Unsold capital: {formatCurrency(counts.unsoldCapitalMinor)}
           </p>
         </div>
         <button
           type="button"
           onClick={() => setModal({ type: 'buy_account' })}
-          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-2xl bg-emerald-600 px-4 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-500 active:scale-95"
+          className="inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-2xl bg-emerald-600 px-4 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-500 active:scale-95"
         >
           <Plus className="h-4 w-4" />
           <span>Buy Account</span>
@@ -107,7 +107,7 @@ export function AccountsView() {
           placeholder="Search accounts by remark..."
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          className="min-h-[46px] w-full rounded-2xl border border-slate-200 bg-white pr-10 pl-10 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none dark:border-slate-800 dark:bg-[#111827] dark:text-slate-100"
+          className="min-h-[46px] w-full rounded-2xl border border-slate-200 bg-white pr-10 pl-10 text-base text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none dark:border-slate-800 dark:bg-[#111827] dark:text-slate-100"
         />
         {search && (
           <button
@@ -186,32 +186,32 @@ export function AccountsView() {
                 </div>
 
                 <div className="mt-3 grid grid-cols-2 gap-2 rounded-2xl bg-slate-50 p-3 text-xs dark:bg-slate-900/70">
-                  <div>
+                  <div className="min-w-0">
                     <span className="block text-[11px] text-slate-500 dark:text-slate-400">
                       Purchase Price
                     </span>
-                    <span className="tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+                    <span className="tabular-nums break-words font-semibold text-slate-900 dark:text-slate-100">
                       {formatCurrency(acc.purchaseAmountMinor)}
                     </span>
                   </div>
 
                   {isSold && acc.sellingAmountMinor !== null ? (
-                    <div>
+                    <div className="min-w-0">
                       <span className="block text-[11px] text-slate-500 dark:text-slate-400">
                         Selling Price
                       </span>
-                      <span className="tabular-nums font-semibold text-emerald-600 dark:text-emerald-400">
+                      <span className="tabular-nums break-words font-semibold text-emerald-600 dark:text-emerald-400">
                         {formatCurrency(acc.sellingAmountMinor)}
                       </span>
                     </div>
                   ) : (
-                    <div className="flex items-center justify-end">
+                    <div className="flex min-w-0 items-center justify-end">
                       <button
                         type="button"
                         onClick={() => setModal({ type: 'sell_account', account: acc })}
-                        className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 text-xs font-semibold text-white transition hover:bg-emerald-500 active:scale-95"
+                        className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-emerald-600 px-3 text-xs font-semibold text-white transition hover:bg-emerald-500 active:scale-95"
                       >
-                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
                         <span>Mark as Sold</span>
                       </button>
                     </div>
@@ -219,13 +219,13 @@ export function AccountsView() {
                 </div>
 
                 {isSold && profitMinor !== null && acc.soldAt && (
-                  <div className="mt-2.5 flex items-center justify-between gap-2 text-xs">
-                    <div>
+                  <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="min-w-0">
                       <span className="text-slate-500 dark:text-slate-400">
                         Sold {formatLocalDateTime(acc.soldAt)} ·{' '}
                       </span>
                       <span
-                        className={`tabular-nums font-semibold ${
+                        className={`tabular-nums break-words font-semibold ${
                           profitMinor >= 0
                             ? 'text-emerald-600 dark:text-emerald-400'
                             : 'text-rose-600 dark:text-rose-400'
@@ -239,7 +239,7 @@ export function AccountsView() {
                     <button
                       type="button"
                       onClick={() => setConfirmUndo(acc)}
-                      className="inline-flex min-h-[34px] items-center gap-1 rounded-xl border border-slate-200 px-2.5 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                      className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-xl border border-slate-200 px-2.5 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                     >
                       <RotateCcw className="h-3 w-3" />
                       <span>Undo Sale</span>

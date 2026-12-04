@@ -13,9 +13,9 @@ function AppShell() {
   const { activeTab } = useFinance();
 
   return (
-    <div className="min-h-dvh bg-[var(--bg-app)] text-[var(--text-primary)]">
+    <div className="min-h-dvh w-full bg-[var(--bg-app)] text-[var(--text-primary)]">
       <Header />
-      <main className="pb-nav-safe mx-auto max-w-2xl px-4 pt-4">
+      <main className="safe-main mx-auto w-full max-w-2xl pt-4">
         {activeTab === 'home' && <HomeView />}
         {activeTab === 'accounts' && <AccountsView />}
         {activeTab === 'transactions' && <TransactionsView />}

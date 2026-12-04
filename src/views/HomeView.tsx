@@ -94,14 +94,14 @@ export function HomeView() {
       <MonthYearSwitcher mode="month" />
 
       {/* Hero Summary Card */}
-      <section className="rounded-3xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-gradient-to-br dark:from-[#111827] dark:to-[#0f172a]">
+      <section className="rounded-3xl border border-slate-200 bg-white p-4 shadow-xs sm:p-5 dark:border-slate-800 dark:bg-gradient-to-br dark:from-[#111827] dark:to-[#0f172a]">
         <div className="flex items-start justify-between gap-3">
-          <div>
+          <div className="min-w-0 flex-1">
             <p className="text-xs font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
               Net Monthly Earnings · {formatMonthYear(selectedYear, selectedMonth)}
             </p>
             <p
-              className={`tabular-nums mt-1.5 text-3xl font-bold tracking-tight ${
+              className={`tabular-nums mt-1.5 break-words text-2xl font-bold tracking-tight sm:text-3xl ${
                 earningsPositive
                   ? 'text-emerald-600 dark:text-emerald-400'
                   : 'text-rose-600 dark:text-rose-400'
@@ -212,9 +212,9 @@ export function HomeView() {
 
       {/* Monthly Financial Metrics Grid */}
       <section aria-label="Monthly breakdown" className="grid grid-cols-2 gap-2.5">
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
-          <p className="text-xs text-slate-500 dark:text-slate-400">CODM Purchases</p>
-          <p className="tabular-nums mt-1 text-base font-bold text-slate-900 dark:text-slate-100">
+        <div className="min-w-0 rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4 dark:border-slate-800 dark:bg-[#111827]">
+          <p className="truncate text-xs text-slate-500 dark:text-slate-400">CODM Purchases</p>
+          <p className="tabular-nums mt-1 break-words text-sm font-bold text-slate-900 sm:text-base dark:text-slate-100">
             {formatCurrency(summary.accountInvestmentMinor)}
           </p>
           <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
@@ -222,9 +222,9 @@ export function HomeView() {
           </p>
         </div>
 
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
-          <p className="text-xs text-slate-500 dark:text-slate-400">CODM Sales Revenue</p>
-          <p className="tabular-nums mt-1 text-base font-bold text-emerald-600 dark:text-emerald-400">
+        <div className="min-w-0 rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4 dark:border-slate-800 dark:bg-[#111827]">
+          <p className="truncate text-xs text-slate-500 dark:text-slate-400">CODM Sales Revenue</p>
+          <p className="tabular-nums mt-1 break-words text-sm font-bold text-emerald-600 sm:text-base dark:text-emerald-400">
             {formatCurrency(summary.salesRevenueMinor)}
           </p>
           <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
@@ -232,10 +232,10 @@ export function HomeView() {
           </p>
         </div>
 
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
-          <p className="text-xs text-slate-500 dark:text-slate-400">Realized CODM P/L</p>
+        <div className="min-w-0 rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4 dark:border-slate-800 dark:bg-[#111827]">
+          <p className="truncate text-xs text-slate-500 dark:text-slate-400">Realized CODM P/L</p>
           <p
-            className={`tabular-nums mt-1 text-base font-bold ${
+            className={`tabular-nums mt-1 break-words text-sm font-bold sm:text-base ${
               summary.codmProfitMinor >= 0
                 ? 'text-emerald-600 dark:text-emerald-400'
                 : 'text-rose-600 dark:text-rose-400'
@@ -248,9 +248,9 @@ export function HomeView() {
           </p>
         </div>
 
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
-          <p className="text-xs text-slate-500 dark:text-slate-400">Other Income</p>
-          <p className="tabular-nums mt-1 text-base font-bold text-emerald-600 dark:text-emerald-400">
+        <div className="min-w-0 rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4 dark:border-slate-800 dark:bg-[#111827]">
+          <p className="truncate text-xs text-slate-500 dark:text-slate-400">Other Income</p>
+          <p className="tabular-nums mt-1 break-words text-sm font-bold text-emerald-600 sm:text-base dark:text-emerald-400">
             {formatCurrency(summary.otherIncomeMinor)}
           </p>
           <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
@@ -258,9 +258,9 @@ export function HomeView() {
           </p>
         </div>
 
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
-          <p className="text-xs text-slate-500 dark:text-slate-400">Personal Expenses</p>
-          <p className="tabular-nums mt-1 text-base font-bold text-rose-600 dark:text-rose-400">
+        <div className="min-w-0 rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4 dark:border-slate-800 dark:bg-[#111827]">
+          <p className="truncate text-xs text-slate-500 dark:text-slate-400">Personal Expenses</p>
+          <p className="tabular-nums mt-1 break-words text-sm font-bold text-rose-600 sm:text-base dark:text-rose-400">
             {formatCurrency(summary.expensesMinor)}
           </p>
           <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
@@ -268,9 +268,9 @@ export function HomeView() {
           </p>
         </div>
 
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
-          <p className="text-xs text-slate-500 dark:text-slate-400">Unsold Capital</p>
-          <p className="tabular-nums mt-1 text-base font-bold text-amber-600 dark:text-amber-400">
+        <div className="min-w-0 rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4 dark:border-slate-800 dark:bg-[#111827]">
+          <p className="truncate text-xs text-slate-500 dark:text-slate-400">Unsold Capital</p>
+          <p className="tabular-nums mt-1 break-words text-sm font-bold text-amber-600 sm:text-base dark:text-amber-400">
             {formatCurrency(summary.unsoldInventoryValueMinor)}
           </p>
           <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
@@ -317,7 +317,7 @@ export function HomeView() {
                   onClick={() => handleOpenTransaction(tx.kind, tx.sourceId)}
                   className="flex w-full items-center justify-between gap-3 py-3 text-left transition hover:bg-slate-50/70 active:scale-[0.99] dark:hover:bg-slate-800/40"
                 >
-                  <div className="flex min-w-0 items-center gap-3">
+                  <div className="flex min-w-0 flex-1 items-center gap-3">
                     <div
                       className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
                         isInflow
@@ -331,11 +331,11 @@ export function HomeView() {
                         <ArrowUpRight className="h-4 w-4" />
                       )}
                     </div>
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <p className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
                         {tx.remark}
                       </p>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
                         {tx.kind === 'account_purchase'
                           ? 'Account Purchase'
                           : tx.kind === 'account_sale'
@@ -347,9 +347,9 @@ export function HomeView() {
                       </p>
                     </div>
                   </div>
-                  <div className="shrink-0 text-right">
+                  <div className="max-w-[46%] shrink-0 text-right">
                     <p
-                      className={`tabular-nums text-sm font-semibold ${
+                      className={`tabular-nums break-words text-sm font-semibold ${
                         isInflow
                           ? 'text-emerald-600 dark:text-emerald-400'
                           : 'text-rose-600 dark:text-rose-400'

@@ -14,7 +14,12 @@ export function PwaUpdateBanner() {
   return (
     <div
       role="status"
-      className="fixed inset-x-4 bottom-[calc(5.25rem+env(safe-area-inset-bottom))] z-40 mx-auto max-w-md animate-sheet-up rounded-2xl border border-emerald-500/30 bg-slate-900/95 p-3.5 text-slate-100 shadow-xl backdrop-blur-md"
+      style={{
+        bottom: 'calc(5.25rem + env(safe-area-inset-bottom))',
+        left: 'max(env(safe-area-inset-left), 1rem)',
+        right: 'max(env(safe-area-inset-right), 1rem)',
+      }}
+      className="animate-fade-in fixed z-40 mx-auto max-w-md rounded-2xl border border-emerald-500/30 bg-slate-900 p-3.5 text-slate-100 shadow-xl"
     >
       <div className="flex items-center justify-between gap-3">
         <div className="min-w-0 flex-1">
@@ -26,7 +31,7 @@ export function PwaUpdateBanner() {
           </p>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5">
           <button
             type="button"
             disabled={hasUnsavedChanges}

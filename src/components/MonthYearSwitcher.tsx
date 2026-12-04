@@ -49,7 +49,7 @@ export function MonthYearSwitcher({ mode = 'month' }: MonthYearSwitcherProps) {
   }
 
   return (
-    <div className="flex items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xs dark:border-slate-800 dark:bg-[#111827]">
+    <div className="flex w-full items-center justify-between gap-1 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xs dark:border-slate-800 dark:bg-[#111827]">
       <button
         type="button"
         onClick={handlePrev}
@@ -59,14 +59,14 @@ export function MonthYearSwitcher({ mode = 'month' }: MonthYearSwitcherProps) {
         <ChevronLeft className="h-5 w-5" />
       </button>
 
-      <div className="flex flex-wrap items-center justify-center gap-2">
+      <div className="flex min-w-0 flex-1 flex-wrap items-center justify-center gap-1">
         {mode === 'month' ? (
-          <div className="flex items-center gap-1.5">
+          <div className="flex min-w-0 items-center gap-1">
             <select
               aria-label="Select month"
               value={selectedMonth}
               onChange={(e) => setSelectedPeriod(selectedYear, Number(e.target.value))}
-              className="min-h-[40px] rounded-xl bg-transparent px-2 text-sm font-semibold text-slate-900 focus:outline-none dark:text-slate-100"
+              className="min-h-[40px] max-w-full rounded-xl bg-transparent px-1.5 text-base font-semibold text-slate-900 focus:outline-none dark:text-slate-100"
             >
               {Array.from({ length: 12 }, (_, idx) => idx + 1).map((m) => (
                 <option key={m} value={m} className="bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100">
@@ -78,7 +78,7 @@ export function MonthYearSwitcher({ mode = 'month' }: MonthYearSwitcherProps) {
               aria-label="Select year"
               value={selectedYear}
               onChange={(e) => setSelectedPeriod(Number(e.target.value), selectedMonth)}
-              className="min-h-[40px] rounded-xl bg-transparent px-1.5 text-sm font-semibold text-slate-900 focus:outline-none dark:text-slate-100"
+              className="min-h-[40px] rounded-xl bg-transparent px-1 text-base font-semibold text-slate-900 focus:outline-none dark:text-slate-100"
             >
               {yearOptions.map((y) => (
                 <option key={y} value={y} className="bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100">
@@ -92,7 +92,7 @@ export function MonthYearSwitcher({ mode = 'month' }: MonthYearSwitcherProps) {
             aria-label="Select year"
             value={selectedYear}
             onChange={(e) => setSelectedPeriod(Number(e.target.value), selectedMonth)}
-            className="min-h-[40px] rounded-xl bg-transparent px-3 text-sm font-semibold text-slate-900 focus:outline-none dark:text-slate-100"
+            className="min-h-[40px] rounded-xl bg-transparent px-3 text-base font-semibold text-slate-900 focus:outline-none dark:text-slate-100"
           >
             {yearOptions.map((y) => (
               <option key={y} value={y} className="bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100">
@@ -106,7 +106,7 @@ export function MonthYearSwitcher({ mode = 'month' }: MonthYearSwitcherProps) {
           <button
             type="button"
             onClick={jumpToCurrentMonth}
-            className="rounded-full bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-600 transition hover:bg-emerald-500/25 dark:text-emerald-400"
+            className="shrink-0 rounded-full bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-600 transition hover:bg-emerald-500/25 dark:text-emerald-400"
           >
             Current
           </button>

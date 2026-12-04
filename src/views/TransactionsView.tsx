@@ -126,13 +126,13 @@ export function TransactionsView() {
 
       {/* Category & Period Controls */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="grid flex-1 grid-cols-4 gap-1 rounded-2xl border border-slate-200 bg-white p-1 dark:border-slate-800 dark:bg-[#111827]">
+        <div className="grid min-w-0 flex-1 grid-cols-4 gap-1 rounded-2xl border border-slate-200 bg-white p-1 dark:border-slate-800 dark:bg-[#111827]">
           {filterButtons.map((btn) => (
             <button
               key={btn.id}
               type="button"
               onClick={() => setFilter(btn.id)}
-              className={`min-h-[38px] rounded-xl px-2 text-xs font-semibold transition ${
+              className={`min-h-[38px] min-w-0 truncate rounded-xl px-1.5 text-[11px] font-semibold transition sm:px-2 sm:text-xs ${
                 filter === btn.id
                   ? 'bg-slate-900 text-white dark:bg-emerald-600'
                   : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
@@ -146,7 +146,7 @@ export function TransactionsView() {
         <button
           type="button"
           onClick={() => setScope((s) => (s === 'month' ? 'all_time' : 'month'))}
-          className="min-h-[46px] rounded-2xl border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 dark:border-slate-800 dark:bg-[#111827] dark:text-slate-200"
+          className="min-h-[46px] shrink-0 rounded-2xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 dark:border-slate-800 dark:bg-[#111827] dark:text-slate-200"
         >
           {scope === 'month' ? 'Selected Month' : 'All History'}
         </button>
@@ -161,7 +161,7 @@ export function TransactionsView() {
           placeholder="Search by remark..."
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          className="min-h-[46px] w-full rounded-2xl border border-slate-200 bg-white pr-10 pl-10 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none dark:border-slate-800 dark:bg-[#111827] dark:text-slate-100"
+          className="min-h-[46px] w-full rounded-2xl border border-slate-200 bg-white pr-10 pl-10 text-base text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none dark:border-slate-800 dark:bg-[#111827] dark:text-slate-100"
         />
         {search && (
           <button
@@ -205,7 +205,7 @@ export function TransactionsView() {
                 key={tx.id}
                 className="flex items-center justify-between gap-2 py-3.5"
               >
-                <div className="flex min-w-0 flex-1 items-center gap-3">
+                <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3">
                   <div
                     className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
                       isInflow
@@ -219,20 +219,20 @@ export function TransactionsView() {
                       <ArrowUpRight className="h-4 w-4" />
                     )}
                   </div>
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <p className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
                       {tx.remark}
                     </p>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
                       {kindLabel} · {formatLocalDateTime(tx.occurredAt)}
                     </p>
                   </div>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-2">
+                <div className="flex shrink-0 items-center gap-1 sm:gap-2">
                   <div className="text-right">
                     <p
-                      className={`tabular-nums text-sm font-bold ${
+                      className={`tabular-nums text-xs font-bold sm:text-sm ${
                         isInflow
                           ? 'text-emerald-600 dark:text-emerald-400'
                           : 'text-rose-600 dark:text-rose-400'

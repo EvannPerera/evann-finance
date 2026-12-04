@@ -1,4 +1,5 @@
 import { AlertTriangle } from 'lucide-react';
+import { KeyboardAwareModal } from './modals/KeyboardAwareModal';
 
 interface ConfirmDialogProps {
   open: boolean;
@@ -19,17 +20,16 @@ export function ConfirmDialog({
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
-  if (!open) return null;
-
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-4 backdrop-blur-xs sm:items-center"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="confirm-dialog-title"
-    >
-      <div className="animate-sheet-up w-full max-w-sm rounded-3xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-[#111827]">
-        <div className="mb-3 flex items-center gap-3">
+    <KeyboardAwareModal
+      open={open}
+      onClose={onCancel}
+      labelledBy="confirm-dialog-title"
+      variant="dialog"
+      maxWidthClass="max-w-sm"
+      zIndexClass="z-[60]"
+      header={
+        <div className="flex items-center gap-3">
           <div
             className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl ${
               destructive
@@ -41,14 +41,13 @@ export function ConfirmDialog({
           </div>
           <h3
             id="confirm-dialog-title"
-            className="text-base font-semibold text-slate-900 dark:text-slate-50"
+            className="min-w-0 text-base font-semibold text-slate-900 dark:text-slate-50"
           >
             {title}
           </h3>
         </div>
-        <p className="mb-5 text-sm leading-relaxed text-slate-600 dark:text-slate-300">
-          {description}
-        </p>
+      }
+      footer={
         <div className="grid grid-cols-2 gap-2.5">
           <button
             type="button"
@@ -69,7 +68,11 @@ export function ConfirmDialog({
             {confirmLabel}
           </button>
         </div>
-      </div>
-    </div>
+      }
+    >
+      <p className="text-sm leading-relaxed break-words text-slate-600 dark:text-slate-300">
+        {description}
+      </p>
+    </KeyboardAwareModal>
   );
 }

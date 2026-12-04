@@ -70,11 +70,11 @@ export function ReportsView() {
 
   return (
     <div className="animate-fade-in space-y-5">
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="text-lg font-bold text-slate-900 dark:text-slate-50">
           Financial Reports
         </h2>
-        <div className="grid grid-cols-2 rounded-2xl border border-slate-200 bg-white p-1 dark:border-slate-800 dark:bg-[#111827]">
+        <div className="grid shrink-0 grid-cols-2 rounded-2xl border border-slate-200 bg-white p-1 dark:border-slate-800 dark:bg-[#111827]">
           <button
             type="button"
             onClick={() => setReportMode('monthly')}
@@ -111,22 +111,22 @@ export function ReportsView() {
         </h3>
 
         <dl className="mt-4 space-y-3 text-sm">
-          <div className="flex items-center justify-between">
-            <dt className="text-slate-600 dark:text-slate-300">CODM Account Investments</dt>
-            <dd className="tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+          <div className="flex items-center justify-between gap-3">
+            <dt className="min-w-0 text-slate-600 dark:text-slate-300">CODM Account Investments</dt>
+            <dd className="tabular-nums shrink-0 text-right font-semibold text-slate-900 dark:text-slate-100">
               {formatCurrency(summary.accountInvestmentMinor)}
             </dd>
           </div>
-          <div className="flex items-center justify-between">
-            <dt className="text-slate-600 dark:text-slate-300">CODM Sales Revenue</dt>
-            <dd className="tabular-nums font-semibold text-emerald-600 dark:text-emerald-400">
+          <div className="flex items-center justify-between gap-3">
+            <dt className="min-w-0 text-slate-600 dark:text-slate-300">CODM Sales Revenue</dt>
+            <dd className="tabular-nums shrink-0 text-right font-semibold text-emerald-600 dark:text-emerald-400">
               {formatCurrency(summary.salesRevenueMinor)}
             </dd>
           </div>
-          <div className="flex items-center justify-between">
-            <dt className="text-slate-600 dark:text-slate-300">Realized CODM Profit / Loss</dt>
+          <div className="flex items-center justify-between gap-3">
+            <dt className="min-w-0 text-slate-600 dark:text-slate-300">Realized CODM Profit / Loss</dt>
             <dd
-              className={`tabular-nums font-semibold ${
+              className={`tabular-nums shrink-0 text-right font-semibold ${
                 summary.codmProfitMinor >= 0
                   ? 'text-emerald-600 dark:text-emerald-400'
                   : 'text-rose-600 dark:text-rose-400'
@@ -135,26 +135,26 @@ export function ReportsView() {
               {formatCurrency(summary.codmProfitMinor, { showSign: true })}
             </dd>
           </div>
-          <div className="flex items-center justify-between">
-            <dt className="text-slate-600 dark:text-slate-300">Other Income</dt>
-            <dd className="tabular-nums font-semibold text-emerald-600 dark:text-emerald-400">
+          <div className="flex items-center justify-between gap-3">
+            <dt className="min-w-0 text-slate-600 dark:text-slate-300">Other Income</dt>
+            <dd className="tabular-nums shrink-0 text-right font-semibold text-emerald-600 dark:text-emerald-400">
               {formatCurrency(summary.otherIncomeMinor)}
             </dd>
           </div>
-          <div className="flex items-center justify-between">
-            <dt className="text-slate-600 dark:text-slate-300">Personal Expenses</dt>
-            <dd className="tabular-nums font-semibold text-rose-600 dark:text-rose-400">
+          <div className="flex items-center justify-between gap-3">
+            <dt className="min-w-0 text-slate-600 dark:text-slate-300">Personal Expenses</dt>
+            <dd className="tabular-nums shrink-0 text-right font-semibold text-rose-600 dark:text-rose-400">
               -{formatCurrency(summary.expensesMinor)}
             </dd>
           </div>
 
           <div className="border-t border-slate-100 pt-3 dark:border-slate-800">
-            <div className="flex items-center justify-between">
-              <dt className="font-semibold text-slate-900 dark:text-slate-50">
+            <div className="flex items-center justify-between gap-3">
+              <dt className="min-w-0 font-semibold text-slate-900 dark:text-slate-50">
                 Net {reportMode === 'monthly' ? 'Monthly' : 'Annual'} Earnings
               </dt>
               <dd
-                className={`tabular-nums text-base font-bold ${
+                className={`tabular-nums shrink-0 text-right text-base font-bold ${
                   summary.netEarningsMinor >= 0
                     ? 'text-emerald-600 dark:text-emerald-400'
                     : 'text-rose-600 dark:text-rose-400'
@@ -163,12 +163,12 @@ export function ReportsView() {
                 {formatCurrency(summary.netEarningsMinor, { showSign: true })}
               </dd>
             </div>
-            <div className="mt-2 flex items-center justify-between">
-              <dt className="text-slate-600 dark:text-slate-300">
+            <div className="mt-2 flex items-center justify-between gap-3">
+              <dt className="min-w-0 text-slate-600 dark:text-slate-300">
                 {reportMode === 'monthly' ? 'Monthly' : 'Annual'} Cash Flow
               </dt>
               <dd
-                className={`tabular-nums font-semibold ${
+                className={`tabular-nums shrink-0 text-right font-semibold ${
                   summary.cashFlowMinor >= 0
                     ? 'text-emerald-600 dark:text-emerald-400'
                     : 'text-rose-600 dark:text-rose-400'
@@ -177,11 +177,11 @@ export function ReportsView() {
                 {formatCurrency(summary.cashFlowMinor, { showSign: true })}
               </dd>
             </div>
-            <div className="mt-2 flex items-center justify-between">
-              <dt className="text-slate-600 dark:text-slate-300">
+            <div className="mt-2 flex items-center justify-between gap-3">
+              <dt className="min-w-0 text-slate-600 dark:text-slate-300">
                 Unsold Inventory (Period End)
               </dt>
-              <dd className="tabular-nums font-semibold text-amber-600 dark:text-amber-400">
+              <dd className="tabular-nums shrink-0 text-right font-semibold text-amber-600 dark:text-amber-400">
                 {formatCurrency(summary.unsoldInventoryValueMinor)} ({summary.unsoldInventoryCount})
               </dd>
             </div>

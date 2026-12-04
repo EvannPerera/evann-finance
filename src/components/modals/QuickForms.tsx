@@ -12,6 +12,7 @@ import {
 } from '../../db/database';
 import { formatCurrency, minorToInputValue, parseCurrencyInput } from '../../lib/currency';
 import { fromLocalDateTimeInputValue, toLocalDateTimeInputValue } from '../../lib/dates';
+import { KeyboardAwareModal } from './KeyboardAwareModal';
 
 const EXPENSE_SUGGESTIONS = [
   'Fuel',
@@ -240,17 +241,18 @@ export function QuickForms() {
       : null;
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-xs sm:items-center sm:p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="quick-form-title"
-    >
-      <div className="safe-bottom animate-sheet-up max-h-[92dvh] w-full max-w-lg overflow-y-auto rounded-t-3xl border border-slate-200 bg-white p-5 shadow-2xl sm:rounded-3xl dark:border-slate-800 dark:bg-[#111827]">
-        <div className="mb-4 flex items-center justify-between">
+    <KeyboardAwareModal
+      open={true}
+      onClose={handleClose}
+      labelledBy="quick-form-title"
+      variant="sheet"
+      maxWidthClass="max-w-lg"
+      formWrap={{ onSubmit: (e) => void handleSubmit(e) }}
+      header={
+        <div className="flex items-center justify-between gap-2">
           <h2
             id="quick-form-title"
-            className="text-lg font-semibold text-slate-900 dark:text-slate-50"
+            className="min-w-0 truncate text-lg font-semibold text-slate-900 dark:text-slate-50"
           >
             {titleMap[modal.type]}
           </h2>
@@ -258,244 +260,245 @@ export function QuickForms() {
             type="button"
             onClick={handleClose}
             aria-label="Close modal"
-            className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-500 transition hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-slate-500 transition hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
           >
             <X className="h-5 w-5" />
           </button>
         </div>
+      }
+      footer={
+        <div className="flex gap-2.5">
+          <button
+            type="button"
+            onClick={handleClose}
+            className="min-h-[48px] flex-1 rounded-2xl border border-slate-200 bg-slate-100 px-4 text-sm font-semibold text-slate-700 transition hover:bg-slate-200 active:scale-[0.98] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={submitting}
+            className="inline-flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-2xl bg-emerald-600 px-4 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-500 active:scale-[0.98] disabled:opacity-60"
+          >
+            <Check className="h-4 w-4" />
+            <span>{submitting ? 'Saving...' : 'Save'}</span>
+          </button>
+        </div>
+      }
+    >
+      <div className="space-y-4">
+        {modal.type === 'sell_account' ? (
+          <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-900/70">
+            <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              Account
+            </p>
+            <p className="mt-0.5 break-words text-sm font-semibold text-slate-900 dark:text-slate-100">
+              {modal.account.remark}
+            </p>
+            <p className="tabular-nums mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Purchase Cost: {formatCurrency(modal.account.purchaseAmountMinor)}
+            </p>
+          </div>
+        ) : (
+          <div>
+            <label
+              htmlFor="field-remark"
+              className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300"
+            >
+              Remark
+            </label>
+            <input
+              id="field-remark"
+              type="text"
+              autoFocus
+              required
+              placeholder={
+                modal.type === 'buy_account' || modal.type === 'edit_account'
+                  ? 'e.g. Mythic Ghost Lv150'
+                  : modal.type === 'add_expense' || modal.type === 'edit_expense'
+                    ? 'e.g. Fuel, Food, Gym fees'
+                    : 'e.g. Freelance, Bonus, Refund'
+              }
+              value={remark}
+              onChange={(e) => {
+                setRemark(e.target.value);
+                markDirty();
+              }}
+              className="min-h-[48px] w-full rounded-2xl border border-slate-300 bg-white px-4 text-base text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            />
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
-          {modal.type === 'sell_account' ? (
-            <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-900/70">
-              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                Account
-              </p>
-              <p className="mt-0.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                {modal.account.remark}
-              </p>
-              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                Purchase Cost: {formatCurrency(modal.account.purchaseAmountMinor)}
-              </p>
-            </div>
-          ) : (
-            <div>
-              <label
-                htmlFor="field-remark"
-                className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300"
-              >
-                Remark
-              </label>
-              <input
-                id="field-remark"
-                type="text"
-                autoFocus
-                required
-                placeholder={
-                  modal.type === 'buy_account' || modal.type === 'edit_account'
-                    ? 'e.g. Mythic Ghost Lv150'
-                    : modal.type === 'add_expense' || modal.type === 'edit_expense'
-                      ? 'e.g. Fuel, Food, Gym fees'
-                      : 'e.g. Freelance, Bonus, Refund'
-                }
-                value={remark}
-                onChange={(e) => {
-                  setRemark(e.target.value);
-                  markDirty();
-                }}
-                className="min-h-[48px] w-full rounded-2xl border border-slate-300 bg-white px-4 text-base text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-              />
-
-              {modal.type === 'add_expense' && (
-                <div className="mt-2.5 flex flex-wrap gap-1.5">
-                  {EXPENSE_SUGGESTIONS.map((chip) => (
-                    <button
-                      key={chip}
-                      type="button"
-                      onClick={() => {
-                        setRemark(chip);
-                        markDirty();
-                      }}
-                      className={`rounded-full px-3 py-1.5 text-xs font-medium transition ${
-                        remark === chip
-                          ? 'bg-rose-500 text-white'
-                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700'
-                      }`}
-                    >
-                      {chip}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {modal.type === 'add_income' && (
-                <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                  CODM account sales are recorded separately via Accounts and are not duplicated here.
-                </p>
-              )}
-            </div>
-          )}
-
-          {modal.type !== 'sell_account' && (
-            <div>
-              <label
-                htmlFor="field-amount"
-                className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300"
-              >
-                {modal.type === 'buy_account' || modal.type === 'edit_account'
-                  ? 'Purchase Amount (LKR)'
-                  : 'Amount (LKR)'}
-              </label>
-              <input
-                id="field-amount"
-                type="text"
-                inputMode="decimal"
-                required
-                placeholder="0.00"
-                value={amount}
-                onChange={(e) => {
-                  setAmount(e.target.value);
-                  markDirty();
-                }}
-                className="tabular-nums min-h-[48px] w-full rounded-2xl border border-slate-300 bg-white px-4 text-lg font-semibold text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-              />
-            </div>
-          )}
-
-          {(modal.type === 'sell_account' ||
-            (modal.type === 'edit_account' && modal.account.status === 'sold')) && (
-            <div>
-              <label
-                htmlFor="field-selling-amount"
-                className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300"
-              >
-                Selling Amount (LKR)
-              </label>
-              <input
-                id="field-selling-amount"
-                type="text"
-                inputMode="decimal"
-                autoFocus={modal.type === 'sell_account'}
-                required
-                placeholder="0.00"
-                value={sellingAmount}
-                onChange={(e) => {
-                  setSellingAmount(e.target.value);
-                  markDirty();
-                }}
-                className="tabular-nums min-h-[48px] w-full rounded-2xl border border-slate-300 bg-white px-4 text-lg font-semibold text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-              />
-
-              {liveProfitMinor !== null && (
-                <div className="mt-2 flex items-center justify-between rounded-xl bg-slate-100 px-3 py-2 text-xs dark:bg-slate-800/70">
-                  <span className="text-slate-600 dark:text-slate-300">
-                    Estimated Profit / Loss
-                  </span>
-                  <span
-                    className={`tabular-nums font-semibold ${
-                      liveProfitMinor >= 0
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-rose-600 dark:text-rose-400'
+            {modal.type === 'add_expense' && (
+              <div className="mt-2.5 flex flex-wrap gap-1.5">
+                {EXPENSE_SUGGESTIONS.map((chip) => (
+                  <button
+                    key={chip}
+                    type="button"
+                    onClick={() => {
+                      setRemark(chip);
+                      markDirty();
+                    }}
+                    className={`rounded-full px-3 py-1.5 text-xs font-medium transition ${
+                      remark === chip
+                        ? 'bg-rose-500 text-white'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700'
                     }`}
                   >
-                    {formatCurrency(liveProfitMinor, { showSign: true })}
-                  </span>
-                </div>
-              )}
-            </div>
-          )}
-
-          {!showDateOverride &&
-            (modal.type === 'buy_account' ||
-              modal.type === 'sell_account' ||
-              modal.type === 'add_expense' ||
-              modal.type === 'add_income') && (
-              <button
-                type="button"
-                onClick={() => setShowDateOverride(true)}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 transition hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
-              >
-                <Calendar className="h-3.5 w-3.5" />
-                <span>Adjust date & time (defaults to now)</span>
-              </button>
+                    {chip}
+                  </button>
+                ))}
+              </div>
             )}
 
-          {showDateOverride && (
-            <div className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-900/60">
-              {modal.type !== 'sell_account' && (
-                <div>
-                  <label
-                    htmlFor="field-date"
-                    className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
-                  >
-                    {modal.type === 'buy_account' || modal.type === 'edit_account'
-                      ? 'Purchase Date & Time'
-                      : 'Date & Time'}
-                  </label>
-                  <input
-                    id="field-date"
-                    type="datetime-local"
-                    value={dateInput}
-                    onChange={(e) => {
-                      setDateInput(e.target.value);
-                      markDirty();
-                    }}
-                    className="min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                  />
-                </div>
-              )}
+            {modal.type === 'add_income' && (
+              <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                CODM account sales are recorded separately via Accounts and are not duplicated here.
+              </p>
+            )}
+          </div>
+        )}
 
-              {(modal.type === 'sell_account' ||
-                (modal.type === 'edit_account' && modal.account.status === 'sold')) && (
-                <div>
-                  <label
-                    htmlFor="field-sold-date"
-                    className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
-                  >
-                    Selling Date & Time
-                  </label>
-                  <input
-                    id="field-sold-date"
-                    type="datetime-local"
-                    value={soldDateInput}
-                    onChange={(e) => {
-                      setSoldDateInput(e.target.value);
-                      markDirty();
-                    }}
-                    className="min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                  />
-                </div>
-              )}
-            </div>
-          )}
-
-          {error && (
-            <p
-              role="alert"
-              className="rounded-xl bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-600 dark:text-rose-400"
+        {modal.type !== 'sell_account' && (
+          <div>
+            <label
+              htmlFor="field-amount"
+              className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300"
             >
-              {error}
-            </p>
-          )}
+              {modal.type === 'buy_account' || modal.type === 'edit_account'
+                ? 'Purchase Amount (LKR)'
+                : 'Amount (LKR)'}
+            </label>
+            <input
+              id="field-amount"
+              type="text"
+              inputMode="decimal"
+              required
+              placeholder="0.00"
+              value={amount}
+              onChange={(e) => {
+                setAmount(e.target.value);
+                markDirty();
+              }}
+              className="tabular-nums min-h-[48px] w-full rounded-2xl border border-slate-300 bg-white px-4 text-base font-semibold text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            />
+          </div>
+        )}
 
-          <div className="flex gap-2.5 pt-1">
+        {(modal.type === 'sell_account' ||
+          (modal.type === 'edit_account' && modal.account.status === 'sold')) && (
+          <div>
+            <label
+              htmlFor="field-selling-amount"
+              className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300"
+            >
+              Selling Amount (LKR)
+            </label>
+            <input
+              id="field-selling-amount"
+              type="text"
+              inputMode="decimal"
+              autoFocus={modal.type === 'sell_account'}
+              required
+              placeholder="0.00"
+              value={sellingAmount}
+              onChange={(e) => {
+                setSellingAmount(e.target.value);
+                markDirty();
+              }}
+              className="tabular-nums min-h-[48px] w-full rounded-2xl border border-slate-300 bg-white px-4 text-base font-semibold text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            />
+
+            {liveProfitMinor !== null && (
+              <div className="mt-2 flex items-center justify-between gap-2 rounded-xl bg-slate-100 px-3 py-2 text-xs dark:bg-slate-800/70">
+                <span className="text-slate-600 dark:text-slate-300">
+                  Estimated Profit / Loss
+                </span>
+                <span
+                  className={`tabular-nums font-semibold ${
+                    liveProfitMinor >= 0
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-rose-600 dark:text-rose-400'
+                  }`}
+                >
+                  {formatCurrency(liveProfitMinor, { showSign: true })}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {!showDateOverride &&
+          (modal.type === 'buy_account' ||
+            modal.type === 'sell_account' ||
+            modal.type === 'add_expense' ||
+            modal.type === 'add_income') && (
             <button
               type="button"
-              onClick={handleClose}
-              className="min-h-[48px] flex-1 rounded-2xl border border-slate-200 bg-slate-100 px-4 text-sm font-semibold text-slate-700 transition hover:bg-slate-200 active:scale-[0.98] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              onClick={() => setShowDateOverride(true)}
+              className="inline-flex min-h-[36px] items-center gap-1.5 text-xs font-medium text-slate-500 transition hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
             >
-              Cancel
+              <Calendar className="h-3.5 w-3.5" />
+              <span>Adjust date & time (defaults to now)</span>
             </button>
-            <button
-              type="submit"
-              disabled={submitting}
-              className="inline-flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-2xl bg-emerald-600 px-4 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-500 active:scale-[0.98] disabled:opacity-60"
-            >
-              <Check className="h-4 w-4" />
-              <span>{submitting ? 'Saving...' : 'Save'}</span>
-            </button>
+          )}
+
+        {showDateOverride && (
+          <div className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-900/60">
+            {modal.type !== 'sell_account' && (
+              <div>
+                <label
+                  htmlFor="field-date"
+                  className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
+                >
+                  {modal.type === 'buy_account' || modal.type === 'edit_account'
+                    ? 'Purchase Date & Time'
+                    : 'Date & Time'}
+                </label>
+                <input
+                  id="field-date"
+                  type="datetime-local"
+                  value={dateInput}
+                  onChange={(e) => {
+                    setDateInput(e.target.value);
+                    markDirty();
+                  }}
+                  className="min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3 text-base text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                />
+              </div>
+            )}
+
+            {(modal.type === 'sell_account' ||
+              (modal.type === 'edit_account' && modal.account.status === 'sold')) && (
+              <div>
+                <label
+                  htmlFor="field-sold-date"
+                  className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
+                >
+                  Selling Date & Time
+                </label>
+                <input
+                  id="field-sold-date"
+                  type="datetime-local"
+                  value={soldDateInput}
+                  onChange={(e) => {
+                    setSoldDateInput(e.target.value);
+                    markDirty();
+                  }}
+                  className="min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3 text-base text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                />
+              </div>
+            )}
           </div>
-        </form>
+        )}
+
+        {error && (
+          <p
+            role="alert"
+            className="rounded-xl bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-600 dark:text-rose-400"
+          >
+            {error}
+          </p>
+        )}
       </div>
-    </div>
+    </KeyboardAwareModal>
   );
 }
