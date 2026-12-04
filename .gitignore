@@ -18,6 +18,9 @@ coverage
 .env.local
 .env.*.local
 
+# Vercel local link
+.vercel
+
 # Editor
 .vscode/*
 !.vscode/extensions.json
@@ -28,3 +31,5 @@ coverage
 *.njsproj
 *.sln
 *.sw?
+
+.vercel

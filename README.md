@@ -11,7 +11,7 @@
 
 A minimalist, local-first personal finance and CODM account trading ledger built for mobile-first speed, iPhone standalone PWA installation, and private multi-device cloud synchronization.
 
-> **Live Application:** _Pending deployment — link will be updated upon Vercel deployment._
+> **Live Application:** [https://evann-finance.vercel.app](https://evann-finance.vercel.app)
 
 ---
 
