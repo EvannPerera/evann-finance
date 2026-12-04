@@ -47,8 +47,9 @@ describe('Évann Finance UI integration', () => {
     expect(screen.getByText('+LKR 4,500')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Save' }));
 
-    // Switch to Sold filter tab and verify sold badge and profit
-    await user.click(screen.getByRole('button', { name: /Sold \(1\)/i }));
+    // Switch to Sold filter tab (anchored regex so it never matches "Unsold (1)") and verify sold badge and profit
+    const soldTab = await screen.findByRole('button', { name: /^Sold \(1\)$/i });
+    await user.click(soldTab);
     await waitFor(() => {
       expect(
         screen.getByText((_content, el) => el?.tagName === 'SPAN' && el.textContent === 'Profit +LKR 4,500'),
