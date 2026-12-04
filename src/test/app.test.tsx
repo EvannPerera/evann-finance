@@ -1,8 +1,9 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import App from '../App';
 import { db } from '../db/database';
+import * as supabaseMod from '../lib/supabase';
 
 describe('Évann Finance UI integration', () => {
   beforeEach(async () => {
@@ -68,21 +69,49 @@ describe('Évann Finance UI integration', () => {
   });
 
   it('toggles dark/light theme, hides public signup, and shows Safari PWA install instructions in Settings', async () => {
-    const user = userEvent.setup();
-    render(<App />);
+    const configSpy = vi.spyOn(supabaseMod, 'isSupabaseConfigured').mockReturnValue(true);
+    vi.spyOn(supabaseMod, 'getSupabaseClient').mockReturnValue(null);
 
-    await user.click(screen.getByRole('button', { name: 'Open settings' }));
-    const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).getByText('Local-Only Mode')).toBeInTheDocument();
-    expect(within(dialog).getByText(/Install on iPhone \(Safari\)/i)).toBeInTheDocument();
+    try {
+      const user = userEvent.setup();
+      render(<App />);
 
-    // Public registration must not be exposed; login must be available
-    expect(within(dialog).queryByText(/Need an account\?/i)).not.toBeInTheDocument();
-    expect(within(dialog).queryByRole('button', { name: /Create Account/i })).not.toBeInTheDocument();
-    expect(within(dialog).getByRole('button', { name: /Sign In/i })).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Open settings' }));
+      const dialog = await screen.findByRole('dialog');
+      expect(within(dialog).getByText('Local-Only Mode')).toBeInTheDocument();
+      expect(within(dialog).getByText(/Install on iPhone \(Safari\)/i)).toBeInTheDocument();
 
-    // Toggle theme from dark to light
-    await user.click(within(dialog).getByRole('button', { name: /Light Mode/i }));
-    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+      // Public registration must not be exposed; login must be available when configured
+      expect(within(dialog).queryByText(/Need an account\?/i)).not.toBeInTheDocument();
+      expect(within(dialog).queryByRole('button', { name: /Create Account/i })).not.toBeInTheDocument();
+      expect(within(dialog).getByRole('button', { name: /Sign In/i })).toBeInTheDocument();
+
+      // Toggle theme from dark to light
+      await user.click(within(dialog).getByRole('button', { name: /Light Mode/i }));
+      expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+    } finally {
+      configSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('works in local-only mode without Supabase credentials', async () => {
+    const configSpy = vi.spyOn(supabaseMod, 'isSupabaseConfigured').mockReturnValue(false);
+    vi.spyOn(supabaseMod, 'getSupabaseClient').mockReturnValue(null);
+
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+
+      await user.click(screen.getByRole('button', { name: 'Open settings' }));
+      const dialog = await screen.findByRole('dialog');
+      expect(within(dialog).getByText('Local-Only Mode')).toBeInTheDocument();
+      expect(
+        within(dialog).getByText(/Supabase credentials are not configured\./i),
+      ).toBeInTheDocument();
+    } finally {
+      configSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
   });
 });

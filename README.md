@@ -149,11 +149,11 @@ npm test            # vitest run
 npm run build       # tsc -b && vite build
 ```
 
-**Verified Automated Test Results (19/19 passing across 4 suites)**:
+**Verified Automated Test Results (20/20 passing across 4 suites)**:
 - `src/test/currency-dates.test.ts` (6 tests): minor-unit parsing, negative/invalid rejection, LKR formatting, local calendar grouping without UTC shift, `datetime-local` round-trips, year boundaries.
 - `src/test/calculations.test.ts` (4 tests): individual account P/L, cross-month purchase/sale accounting, period-end unsold inventory valuation, year-boundary comparisons, soft-delete exclusion.
 - `src/test/database-sync.test.ts` (7 tests): IndexedDB CRUD, undo sale, JSON backup validation/deduplication, sync push/pull, conflict detection & explicit resolution, per-user IndexedDB isolation, sign-out preservation of unsynced/conflicted records, and `+00:00` vs `Z` timestamp normalization.
-- `src/test/app.test.tsx` (2 tests): end-to-end UI buy/sell/expense dashboard math, theme toggle, public signup removal verification, and Safari PWA instructions.
+- `src/test/app.test.tsx` (3 tests): end-to-end UI buy/sell/expense dashboard math, theme toggle, public signup removal verification, local-only mode without Supabase credentials, and Safari PWA instructions.
 
 ---
 
