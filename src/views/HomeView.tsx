@@ -1,0 +1,380 @@
+import { useMemo } from 'react';
+import {
+  ArrowDownLeft,
+  ArrowUpRight,
+  Gamepad2,
+  Package,
+  Plus,
+  TrendingDown,
+  TrendingUp,
+  Wallet,
+} from 'lucide-react';
+import { MonthYearSwitcher } from '../components/MonthYearSwitcher';
+import { useFinance } from '../context/FinanceContext';
+import {
+  buildUnifiedTransactions,
+  calculateMonthlyComparison,
+  calculateMonthlySummary,
+} from '../lib/calculations';
+import { formatCurrency } from '../lib/currency';
+import { formatLocalDateTime, formatMonthYear } from '../lib/dates';
+
+export function HomeView() {
+  const {
+    accounts,
+    expenses,
+    otherIncomes,
+    selectedYear,
+    selectedMonth,
+    setModal,
+    setActiveTab,
+    openUnsoldAccounts,
+  } = useFinance();
+
+  const summary = useMemo(
+    () =>
+      calculateMonthlySummary(
+        accounts,
+        expenses,
+        otherIncomes,
+        selectedYear,
+        selectedMonth,
+      ),
+    [accounts, expenses, otherIncomes, selectedYear, selectedMonth],
+  );
+
+  const comparison = useMemo(
+    () =>
+      calculateMonthlyComparison(
+        accounts,
+        expenses,
+        otherIncomes,
+        selectedYear,
+        selectedMonth,
+      ),
+    [accounts, expenses, otherIncomes, selectedYear, selectedMonth],
+  );
+
+  const recentTransactions = useMemo(
+    () => buildUnifiedTransactions(accounts, expenses, otherIncomes).slice(0, 6),
+    [accounts, expenses, otherIncomes],
+  );
+
+  const accountById = useMemo(
+    () => new Map(accounts.map((a) => [a.id, a])),
+    [accounts],
+  );
+  const expenseById = useMemo(
+    () => new Map(expenses.map((e) => [e.id, e])),
+    [expenses],
+  );
+  const incomeById = useMemo(
+    () => new Map(otherIncomes.map((i) => [i.id, i])),
+    [otherIncomes],
+  );
+
+  const handleOpenTransaction = (kind: string, sourceId: string) => {
+    if (kind === 'account_purchase' || kind === 'account_sale') {
+      const account = accountById.get(sourceId);
+      if (account) setModal({ type: 'edit_account', account });
+    } else if (kind === 'expense') {
+      const expense = expenseById.get(sourceId);
+      if (expense) setModal({ type: 'edit_expense', expense });
+    } else if (kind === 'income') {
+      const income = incomeById.get(sourceId);
+      if (income) setModal({ type: 'edit_income', income });
+    }
+  };
+
+  const earningsPositive = summary.netEarningsMinor >= 0;
+  const earningsDiff = comparison.netEarnings.diffMinor;
+
+  return (
+    <div className="animate-fade-in space-y-5">
+      <MonthYearSwitcher mode="month" />
+
+      {/* Hero Summary Card */}
+      <section className="rounded-3xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-gradient-to-br dark:from-[#111827] dark:to-[#0f172a]">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <p className="text-xs font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              Net Monthly Earnings · {formatMonthYear(selectedYear, selectedMonth)}
+            </p>
+            <p
+              className={`tabular-nums mt-1.5 text-3xl font-bold tracking-tight ${
+                earningsPositive
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {formatCurrency(summary.netEarningsMinor, { showSign: true })}
+            </p>
+          </div>
+          <div
+            className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl ${
+              earningsPositive
+                ? 'bg-emerald-500/15 text-emerald-500'
+                : 'bg-rose-500/15 text-rose-500'
+            }`}
+          >
+            {earningsPositive ? (
+              <TrendingUp className="h-5 w-5" />
+            ) : (
+              <TrendingDown className="h-5 w-5" />
+            )}
+          </div>
+        </div>
+
+        <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
+          <span
+            className={`tabular-nums inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-medium ${
+              earningsDiff >= 0
+                ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                : 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
+            }`}
+          >
+            {formatCurrency(earningsDiff, { showSign: true })} vs prev month
+          </span>
+          <span className="tabular-nums text-slate-500 dark:text-slate-400">
+            Cash Flow:{' '}
+            <strong
+              className={
+                summary.cashFlowMinor >= 0
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400'
+              }
+            >
+              {formatCurrency(summary.cashFlowMinor, { showSign: true })}
+            </strong>
+          </span>
+        </div>
+      </section>
+
+      {/* Four Prominent Quick Actions */}
+      <section aria-label="Quick actions" className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+        <button
+          type="button"
+          onClick={() => setModal({ type: 'buy_account' })}
+          className="flex min-h-[68px] flex-col items-start justify-between rounded-2xl border border-slate-200 bg-white p-3.5 text-left shadow-xs transition hover:border-emerald-500/40 active:scale-[0.98] dark:border-slate-800 dark:bg-[#111827]"
+        >
+          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+            <Gamepad2 className="h-4 w-4" />
+          </div>
+          <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+            Buy Account
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setModal({ type: 'add_expense' })}
+          className="flex min-h-[68px] flex-col items-start justify-between rounded-2xl border border-slate-200 bg-white p-3.5 text-left shadow-xs transition hover:border-rose-500/40 active:scale-[0.98] dark:border-slate-800 dark:bg-[#111827]"
+        >
+          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-rose-500/15 text-rose-500">
+            <ArrowUpRight className="h-4 w-4" />
+          </div>
+          <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+            Add Expense
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setModal({ type: 'add_income' })}
+          className="flex min-h-[68px] flex-col items-start justify-between rounded-2xl border border-slate-200 bg-white p-3.5 text-left shadow-xs transition hover:border-emerald-500/40 active:scale-[0.98] dark:border-slate-800 dark:bg-[#111827]"
+        >
+          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-500">
+            <Plus className="h-4 w-4" />
+          </div>
+          <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+            Add Income
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={openUnsoldAccounts}
+          className="flex min-h-[68px] flex-col items-start justify-between rounded-2xl border border-slate-200 bg-white p-3.5 text-left shadow-xs transition hover:border-amber-500/40 active:scale-[0.98] dark:border-slate-800 dark:bg-[#111827]"
+        >
+          <div className="flex w-full items-center justify-between">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-amber-500/15 text-amber-500">
+              <Package className="h-4 w-4" />
+            </div>
+            <span className="tabular-nums rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-600 dark:text-amber-400">
+              {summary.unsoldInventoryCount}
+            </span>
+          </div>
+          <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+            Unsold Accounts
+          </span>
+        </button>
+      </section>
+
+      {/* Monthly Financial Metrics Grid */}
+      <section aria-label="Monthly breakdown" className="grid grid-cols-2 gap-2.5">
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
+          <p className="text-xs text-slate-500 dark:text-slate-400">CODM Purchases</p>
+          <p className="tabular-nums mt-1 text-base font-bold text-slate-900 dark:text-slate-100">
+            {formatCurrency(summary.accountInvestmentMinor)}
+          </p>
+          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+            {summary.purchasedCount} bought this month
+          </p>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
+          <p className="text-xs text-slate-500 dark:text-slate-400">CODM Sales Revenue</p>
+          <p className="tabular-nums mt-1 text-base font-bold text-emerald-600 dark:text-emerald-400">
+            {formatCurrency(summary.salesRevenueMinor)}
+          </p>
+          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+            {summary.soldCount} sold this month
+          </p>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
+          <p className="text-xs text-slate-500 dark:text-slate-400">Realized CODM P/L</p>
+          <p
+            className={`tabular-nums mt-1 text-base font-bold ${
+              summary.codmProfitMinor >= 0
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : 'text-rose-600 dark:text-rose-400'
+            }`}
+          >
+            {formatCurrency(summary.codmProfitMinor, { showSign: true })}
+          </p>
+          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+            On accounts sold this month
+          </p>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
+          <p className="text-xs text-slate-500 dark:text-slate-400">Other Income</p>
+          <p className="tabular-nums mt-1 text-base font-bold text-emerald-600 dark:text-emerald-400">
+            {formatCurrency(summary.otherIncomeMinor)}
+          </p>
+          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+            {summary.otherIncomeCount} entries
+          </p>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
+          <p className="text-xs text-slate-500 dark:text-slate-400">Personal Expenses</p>
+          <p className="tabular-nums mt-1 text-base font-bold text-rose-600 dark:text-rose-400">
+            {formatCurrency(summary.expensesMinor)}
+          </p>
+          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+            {summary.expensesCount} entries
+          </p>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
+          <p className="text-xs text-slate-500 dark:text-slate-400">Unsold Capital</p>
+          <p className="tabular-nums mt-1 text-base font-bold text-amber-600 dark:text-amber-400">
+            {formatCurrency(summary.unsoldInventoryValueMinor)}
+          </p>
+          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+            {summary.unsoldInventoryCount} unsold at period end
+          </p>
+        </div>
+      </section>
+
+      {/* Recent Transactions */}
+      <section className="rounded-3xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
+        <div className="mb-3 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Wallet className="h-4 w-4 text-slate-400" />
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Recent Activity
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActiveTab('transactions')}
+            className="text-xs font-semibold text-emerald-600 hover:underline dark:text-emerald-400"
+          >
+            View all
+          </button>
+        </div>
+
+        {recentTransactions.length === 0 ? (
+          <div className="rounded-2xl bg-slate-50 px-4 py-8 text-center dark:bg-slate-900/60">
+            <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
+              No records yet
+            </p>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Use the quick actions above to log your first account purchase, expense, or income.
+            </p>
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+            {recentTransactions.map((tx) => {
+              const isInflow = tx.signedCashFlowMinor >= 0;
+              return (
+                <button
+                  key={tx.id}
+                  type="button"
+                  onClick={() => handleOpenTransaction(tx.kind, tx.sourceId)}
+                  className="flex w-full items-center justify-between gap-3 py-3 text-left transition hover:bg-slate-50/70 active:scale-[0.99] dark:hover:bg-slate-800/40"
+                >
+                  <div className="flex min-w-0 items-center gap-3">
+                    <div
+                      className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+                        isInflow
+                          ? 'bg-emerald-500/15 text-emerald-500'
+                          : 'bg-rose-500/15 text-rose-500'
+                      }`}
+                    >
+                      {isInflow ? (
+                        <ArrowDownLeft className="h-4 w-4" />
+                      ) : (
+                        <ArrowUpRight className="h-4 w-4" />
+                      )}
+                    </div>
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
+                        {tx.remark}
+                      </p>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {tx.kind === 'account_purchase'
+                          ? 'Account Purchase'
+                          : tx.kind === 'account_sale'
+                            ? 'Account Sale'
+                            : tx.kind === 'expense'
+                              ? 'Expense'
+                              : 'Other Income'}{' '}
+                        · {formatLocalDateTime(tx.occurredAt)}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="shrink-0 text-right">
+                    <p
+                      className={`tabular-nums text-sm font-semibold ${
+                        isInflow
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-rose-600 dark:text-rose-400'
+                      }`}
+                    >
+                      {formatCurrency(tx.signedCashFlowMinor, { showSign: true })}
+                    </p>
+                    {tx.profitMinor !== undefined && (
+                      <p
+                        className={`tabular-nums text-[11px] font-medium ${
+                          tx.profitMinor >= 0
+                            ? 'text-emerald-600/80 dark:text-emerald-400/80'
+                            : 'text-rose-600/80 dark:text-rose-400/80'
+                        }`}
+                      >
+                        P/L {formatCurrency(tx.profitMinor, { showSign: true })}
+                      </p>
+                    )}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

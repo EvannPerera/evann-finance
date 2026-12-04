@@ -1,0 +1,88 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import App from '../App';
+import { db } from '../db/database';
+
+describe('Évann Finance UI integration', () => {
+  beforeEach(async () => {
+    await db.accounts.clear();
+    await db.expenses.clear();
+    await db.otherIncomes.clear();
+    await db.syncConflicts.clear();
+    await db.settings.clear();
+    window.localStorage.clear();
+  });
+
+  it('supports buying and selling a CODM account, adding an expense, and updating dashboard totals', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    // Verify local-only mode badge & dashboard quick actions
+    expect(await screen.findByText('Local Only')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Buy Account/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Add Expense/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Add Income/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Unsold Accounts/i })).toBeInTheDocument();
+
+    // 1. Buy Account
+    await user.click(screen.getByRole('button', { name: /Buy Account/i }));
+    await user.type(screen.getByLabelText('Remark'), 'Mythic Krig');
+    await user.type(screen.getByLabelText('Purchase Amount (LKR)'), '10000');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    // Verify Unsold Capital reflects 10,000 LKR
+    await waitFor(() => {
+      expect(screen.getByText('1 bought this month')).toBeInTheDocument();
+    });
+
+    // 2. Navigate to Unsold Accounts via quick action and Mark as Sold
+    await user.click(screen.getByRole('button', { name: /Unsold Accounts/i }));
+    expect(await screen.findByText('Mythic Krig')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Mark as Sold/i }));
+    await user.type(screen.getByLabelText('Selling Amount (LKR)'), '14500');
+    // Live profit preview
+    expect(screen.getByText('+LKR 4,500')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    // Switch to Sold filter tab and verify sold badge and profit
+    await user.click(screen.getByRole('button', { name: /Sold \(1\)/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByText((_content, el) => el?.tagName === 'SPAN' && el.textContent === 'Profit +LKR 4,500'),
+      ).toBeInTheDocument();
+    });
+
+    // 3. Go Home and add an expense using quick chip
+    await user.click(screen.getByRole('button', { name: 'Home' }));
+    await user.click(screen.getByRole('button', { name: /Add Expense/i }));
+    await user.click(screen.getByRole('button', { name: 'Fuel' }));
+    await user.type(screen.getByLabelText('Amount (LKR)'), '1500');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    // Net Monthly Earnings (4,500 - 1,500 = +LKR 3,000) and Cash Flow (14,500 - 10,000 - 1,500 = +LKR 3,000)
+    await waitFor(() => {
+      expect(screen.getAllByText('+LKR 3,000')).toHaveLength(2);
+    });
+  });
+
+  it('toggles dark/light theme, hides public signup, and shows Safari PWA install instructions in Settings', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(screen.getByRole('button', { name: 'Open settings' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('Local-Only Mode')).toBeInTheDocument();
+    expect(within(dialog).getByText(/Install on iPhone \(Safari\)/i)).toBeInTheDocument();
+
+    // Public registration must not be exposed; login must be available
+    expect(within(dialog).queryByText(/Need an account\?/i)).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole('button', { name: /Create Account/i })).not.toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: /Sign In/i })).toBeInTheDocument();
+
+    // Toggle theme from dark to light
+    await user.click(within(dialog).getByRole('button', { name: /Light Mode/i }));
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+  });
+});

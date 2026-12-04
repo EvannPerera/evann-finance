@@ -1,0 +1,294 @@
+import { useMemo, useState } from 'react';
+import {
+  CheckCircle2,
+  Edit3,
+  Plus,
+  RotateCcw,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { ConfirmDialog } from '../components/ConfirmDialog';
+import { useFinance, type AccountsFilter } from '../context/FinanceContext';
+import { deleteAccount, undoAccountSale } from '../db/database';
+import { getAccountProfitMinor } from '../lib/calculations';
+import { formatCurrency } from '../lib/currency';
+import { formatLocalDateTime } from '../lib/dates';
+import type { CodmAccount } from '../types/finance';
+
+export function AccountsView() {
+  const { accounts, accountsFilter, setAccountsFilter, setModal } = useFinance();
+  const [search, setSearch] = useState('');
+  const [confirmDelete, setConfirmDelete] = useState<CodmAccount | null>(null);
+  const [confirmUndo, setConfirmUndo] = useState<CodmAccount | null>(null);
+
+  const counts = useMemo(() => {
+    let unsold = 0;
+    let sold = 0;
+    let unsoldCapitalMinor = 0;
+    for (const acc of accounts) {
+      if (acc.status === 'unsold') {
+        unsold += 1;
+        unsoldCapitalMinor += acc.purchaseAmountMinor;
+      } else {
+        sold += 1;
+      }
+    }
+    return { all: accounts.length, unsold, sold, unsoldCapitalMinor };
+  }, [accounts]);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return accounts.filter((acc) => {
+      if (accountsFilter !== 'all' && acc.status !== accountsFilter) {
+        return false;
+      }
+      if (q && !acc.remark.toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    });
+  }, [accounts, accountsFilter, search]);
+
+  const tabs: Array<{ id: AccountsFilter; label: string; count: number }> = [
+    { id: 'all', label: 'All', count: counts.all },
+    { id: 'unsold', label: 'Unsold', count: counts.unsold },
+    { id: 'sold', label: 'Sold', count: counts.sold },
+  ];
+
+  return (
+    <div className="animate-fade-in space-y-4">
+      <div className="flex items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-bold text-slate-900 dark:text-slate-50">
+            CODM Accounts
+          </h2>
+          <p className="tabular-nums text-xs text-slate-500 dark:text-slate-400">
+            Unsold capital: {formatCurrency(counts.unsoldCapitalMinor)}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setModal({ type: 'buy_account' })}
+          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-2xl bg-emerald-600 px-4 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-500 active:scale-95"
+        >
+          <Plus className="h-4 w-4" />
+          <span>Buy Account</span>
+        </button>
+      </div>
+
+      {/* Filter Pills */}
+      <div className="grid grid-cols-3 gap-1.5 rounded-2xl border border-slate-200 bg-white p-1 dark:border-slate-800 dark:bg-[#111827]">
+        {tabs.map((tab) => {
+          const active = accountsFilter === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setAccountsFilter(tab.id)}
+              className={`min-h-[40px] rounded-xl px-2 text-xs font-semibold transition ${
+                active
+                  ? 'bg-slate-900 text-white shadow-xs dark:bg-emerald-600 dark:text-white'
+                  : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
+              }`}
+            >
+              {tab.label} ({tab.count})
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Search Bar */}
+      <div className="relative">
+        <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-400" />
+        <input
+          type="search"
+          aria-label="Search accounts by remark"
+          placeholder="Search accounts by remark..."
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          className="min-h-[46px] w-full rounded-2xl border border-slate-200 bg-white pr-10 pl-10 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none dark:border-slate-800 dark:bg-[#111827] dark:text-slate-100"
+        />
+        {search && (
+          <button
+            type="button"
+            aria-label="Clear search"
+            onClick={() => setSearch('')}
+            className="absolute top-1/2 right-2.5 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-slate-400 hover:text-slate-600"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        )}
+      </div>
+
+      {/* Account List */}
+      {filtered.length === 0 ? (
+        <div className="rounded-3xl border border-slate-200 bg-white px-5 py-10 text-center dark:border-slate-800 dark:bg-[#111827]">
+          <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+            No matching accounts
+          </p>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            {search
+              ? 'Try another search remark or switch filters.'
+              : 'Tap "Buy Account" to record your first CODM account.'}
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {filtered.map((acc) => {
+            const profitMinor = getAccountProfitMinor(acc);
+            const isSold = acc.status === 'sold';
+
+            return (
+              <article
+                key={acc.id}
+                className="rounded-3xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-[#111827]"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="truncate text-base font-semibold text-slate-900 dark:text-slate-50">
+                        {acc.remark}
+                      </h3>
+                      <span
+                        className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                          isSold
+                            ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                            : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
+                        {isSold ? 'Sold' : 'Unsold'}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                      Bought {formatLocalDateTime(acc.purchasedAt)}
+                    </p>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      aria-label={`Edit ${acc.remark}`}
+                      onClick={() => setModal({ type: 'edit_account', account: acc })}
+                      className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-500 transition hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+                    >
+                      <Edit3 className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Delete ${acc.remark}`}
+                      onClick={() => setConfirmDelete(acc)}
+                      className="flex h-10 w-10 items-center justify-center rounded-xl text-rose-500 transition hover:bg-rose-500/10"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="mt-3 grid grid-cols-2 gap-2 rounded-2xl bg-slate-50 p-3 text-xs dark:bg-slate-900/70">
+                  <div>
+                    <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                      Purchase Price
+                    </span>
+                    <span className="tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+                      {formatCurrency(acc.purchaseAmountMinor)}
+                    </span>
+                  </div>
+
+                  {isSold && acc.sellingAmountMinor !== null ? (
+                    <div>
+                      <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                        Selling Price
+                      </span>
+                      <span className="tabular-nums font-semibold text-emerald-600 dark:text-emerald-400">
+                        {formatCurrency(acc.sellingAmountMinor)}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="flex items-center justify-end">
+                      <button
+                        type="button"
+                        onClick={() => setModal({ type: 'sell_account', account: acc })}
+                        className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 text-xs font-semibold text-white transition hover:bg-emerald-500 active:scale-95"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        <span>Mark as Sold</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {isSold && profitMinor !== null && acc.soldAt && (
+                  <div className="mt-2.5 flex items-center justify-between gap-2 text-xs">
+                    <div>
+                      <span className="text-slate-500 dark:text-slate-400">
+                        Sold {formatLocalDateTime(acc.soldAt)} ·{' '}
+                      </span>
+                      <span
+                        className={`tabular-nums font-semibold ${
+                          profitMinor >= 0
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {profitMinor >= 0 ? 'Profit ' : 'Loss '}
+                        {formatCurrency(profitMinor, { showSign: true })}
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setConfirmUndo(acc)}
+                      className="inline-flex min-h-[34px] items-center gap-1 rounded-xl border border-slate-200 px-2.5 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      <span>Undo Sale</span>
+                    </button>
+                  </div>
+                )}
+              </article>
+            );
+          })}
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={confirmDelete !== null}
+        title="Delete account record?"
+        description={
+          confirmDelete
+            ? `Are you sure you want to delete "${confirmDelete.remark}"? This will update your reports.`
+            : ''
+        }
+        confirmLabel="Delete"
+        destructive={true}
+        onConfirm={() => {
+          if (confirmDelete) {
+            void deleteAccount(confirmDelete.id);
+          }
+          setConfirmDelete(null);
+        }}
+        onCancel={() => setConfirmDelete(null)}
+      />
+
+      <ConfirmDialog
+        open={confirmUndo !== null}
+        title="Undo account sale?"
+        description={
+          confirmUndo
+            ? `Revert "${confirmUndo.remark}" back to Unsold status and remove its sale amount and profit?`
+            : ''
+        }
+        confirmLabel="Undo Sale"
+        destructive={false}
+        onConfirm={() => {
+          if (confirmUndo) {
+            void undoAccountSale(confirmUndo.id);
+          }
+          setConfirmUndo(null);
+        }}
+        onCancel={() => setConfirmUndo(null)}
+      />
+    </div>
+  );
+}

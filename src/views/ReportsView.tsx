@@ -1,0 +1,286 @@
+import { useMemo, useState } from 'react';
+import { MonthYearSwitcher } from '../components/MonthYearSwitcher';
+import { useFinance } from '../context/FinanceContext';
+import {
+  calculateMonthlyComparison,
+  calculateMonthlySummary,
+  calculateYearMonthlyBreakdown,
+  calculateYearlySummary,
+} from '../lib/calculations';
+import { formatCurrency } from '../lib/currency';
+import { formatMonthYear, formatShortMonth, getPreviousMonth } from '../lib/dates';
+
+export function ReportsView() {
+  const {
+    accounts,
+    expenses,
+    otherIncomes,
+    selectedYear,
+    selectedMonth,
+    setSelectedPeriod,
+  } = useFinance();
+
+  const [reportMode, setReportMode] = useState<'monthly' | 'yearly'>('monthly');
+
+  const summary = useMemo(
+    () =>
+      reportMode === 'monthly'
+        ? calculateMonthlySummary(
+            accounts,
+            expenses,
+            otherIncomes,
+            selectedYear,
+            selectedMonth,
+          )
+        : calculateYearlySummary(accounts, expenses, otherIncomes, selectedYear),
+    [reportMode, accounts, expenses, otherIncomes, selectedYear, selectedMonth],
+  );
+
+  const comparison = useMemo(
+    () =>
+      calculateMonthlyComparison(
+        accounts,
+        expenses,
+        otherIncomes,
+        selectedYear,
+        selectedMonth,
+      ),
+    [accounts, expenses, otherIncomes, selectedYear, selectedMonth],
+  );
+
+  const yearlyBreakdown = useMemo(
+    () => calculateYearMonthlyBreakdown(accounts, expenses, otherIncomes, selectedYear),
+    [accounts, expenses, otherIncomes, selectedYear],
+  );
+
+  const prevMonth = getPreviousMonth(selectedYear, selectedMonth);
+
+  const comparisonRows = [
+    { label: 'Net Earnings', delta: comparison.netEarnings, invertColor: false },
+    { label: 'Realized CODM Profit', delta: comparison.codmProfit, invertColor: false },
+    { label: 'Cash Flow', delta: comparison.cashFlow, invertColor: false },
+    { label: 'Personal Expenses', delta: comparison.expenses, invertColor: true },
+    { label: 'Other Income', delta: comparison.otherIncome, invertColor: false },
+  ];
+
+  const maxAbsMonthlyNet = Math.max(
+    1,
+    ...yearlyBreakdown.map((m) => Math.abs(m.netEarningsMinor)),
+  );
+
+  return (
+    <div className="animate-fade-in space-y-5">
+      <div className="flex items-center justify-between gap-3">
+        <h2 className="text-lg font-bold text-slate-900 dark:text-slate-50">
+          Financial Reports
+        </h2>
+        <div className="grid grid-cols-2 rounded-2xl border border-slate-200 bg-white p-1 dark:border-slate-800 dark:bg-[#111827]">
+          <button
+            type="button"
+            onClick={() => setReportMode('monthly')}
+            className={`min-h-[36px] rounded-xl px-3 text-xs font-semibold transition ${
+              reportMode === 'monthly'
+                ? 'bg-slate-900 text-white dark:bg-emerald-600'
+                : 'text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            Monthly
+          </button>
+          <button
+            type="button"
+            onClick={() => setReportMode('yearly')}
+            className={`min-h-[36px] rounded-xl px-3 text-xs font-semibold transition ${
+              reportMode === 'yearly'
+                ? 'bg-slate-900 text-white dark:bg-emerald-600'
+                : 'text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            Yearly
+          </button>
+        </div>
+      </div>
+
+      <MonthYearSwitcher mode={reportMode === 'monthly' ? 'month' : 'year'} />
+
+      {/* Statement Card */}
+      <section className="rounded-3xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#111827]">
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+          {reportMode === 'monthly'
+            ? `${formatMonthYear(selectedYear, selectedMonth)} Statement`
+            : `${selectedYear} Annual Statement`}
+        </h3>
+
+        <dl className="mt-4 space-y-3 text-sm">
+          <div className="flex items-center justify-between">
+            <dt className="text-slate-600 dark:text-slate-300">CODM Account Investments</dt>
+            <dd className="tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+              {formatCurrency(summary.accountInvestmentMinor)}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between">
+            <dt className="text-slate-600 dark:text-slate-300">CODM Sales Revenue</dt>
+            <dd className="tabular-nums font-semibold text-emerald-600 dark:text-emerald-400">
+              {formatCurrency(summary.salesRevenueMinor)}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between">
+            <dt className="text-slate-600 dark:text-slate-300">Realized CODM Profit / Loss</dt>
+            <dd
+              className={`tabular-nums font-semibold ${
+                summary.codmProfitMinor >= 0
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {formatCurrency(summary.codmProfitMinor, { showSign: true })}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between">
+            <dt className="text-slate-600 dark:text-slate-300">Other Income</dt>
+            <dd className="tabular-nums font-semibold text-emerald-600 dark:text-emerald-400">
+              {formatCurrency(summary.otherIncomeMinor)}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between">
+            <dt className="text-slate-600 dark:text-slate-300">Personal Expenses</dt>
+            <dd className="tabular-nums font-semibold text-rose-600 dark:text-rose-400">
+              -{formatCurrency(summary.expensesMinor)}
+            </dd>
+          </div>
+
+          <div className="border-t border-slate-100 pt-3 dark:border-slate-800">
+            <div className="flex items-center justify-between">
+              <dt className="font-semibold text-slate-900 dark:text-slate-50">
+                Net {reportMode === 'monthly' ? 'Monthly' : 'Annual'} Earnings
+              </dt>
+              <dd
+                className={`tabular-nums text-base font-bold ${
+                  summary.netEarningsMinor >= 0
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                {formatCurrency(summary.netEarningsMinor, { showSign: true })}
+              </dd>
+            </div>
+            <div className="mt-2 flex items-center justify-between">
+              <dt className="text-slate-600 dark:text-slate-300">
+                {reportMode === 'monthly' ? 'Monthly' : 'Annual'} Cash Flow
+              </dt>
+              <dd
+                className={`tabular-nums font-semibold ${
+                  summary.cashFlowMinor >= 0
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                {formatCurrency(summary.cashFlowMinor, { showSign: true })}
+              </dd>
+            </div>
+            <div className="mt-2 flex items-center justify-between">
+              <dt className="text-slate-600 dark:text-slate-300">
+                Unsold Inventory (Period End)
+              </dt>
+              <dd className="tabular-nums font-semibold text-amber-600 dark:text-amber-400">
+                {formatCurrency(summary.unsoldInventoryValueMinor)} ({summary.unsoldInventoryCount})
+              </dd>
+            </div>
+          </div>
+        </dl>
+      </section>
+
+      {reportMode === 'monthly' ? (
+        <section className="rounded-3xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#111827]">
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            Compared to {formatMonthYear(prevMonth.year, prevMonth.month)}
+          </h3>
+          <div className="mt-3 divide-y divide-slate-100 dark:divide-slate-800/80">
+            {comparisonRows.map((row) => {
+              const positiveIsGood = row.invertColor
+                ? row.delta.diffMinor <= 0
+                : row.delta.diffMinor >= 0;
+              return (
+                <div
+                  key={row.label}
+                  className="flex items-center justify-between gap-2 py-2.5 text-xs"
+                >
+                  <div>
+                    <p className="font-medium text-slate-800 dark:text-slate-200">
+                      {row.label}
+                    </p>
+                    <p className="tabular-nums text-[11px] text-slate-500 dark:text-slate-400">
+                      Prev: {formatCurrency(row.delta.previousMinor)}
+                    </p>
+                  </div>
+                  <div className="text-right">
+                    <p
+                      className={`tabular-nums font-semibold ${
+                        positiveIsGood
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-rose-600 dark:text-rose-400'
+                      }`}
+                    >
+                      {formatCurrency(row.delta.diffMinor, { showSign: true })}
+                    </p>
+                    {row.delta.percentChange !== null && (
+                      <p className="tabular-nums text-[11px] text-slate-500 dark:text-slate-400">
+                        {row.delta.percentChange > 0 ? '+' : ''}
+                        {row.delta.percentChange}%
+                      </p>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      ) : (
+        <section className="rounded-3xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#111827]">
+          <h3 className="mb-3 text-sm font-semibold text-slate-900 dark:text-slate-100">
+            {selectedYear} Monthly Breakdown
+          </h3>
+          <div className="space-y-2.5">
+            {yearlyBreakdown.map((m) => {
+              const pct = Math.round((Math.abs(m.netEarningsMinor) / maxAbsMonthlyNet) * 100);
+              const positive = m.netEarningsMinor >= 0;
+              return (
+                <button
+                  key={m.month}
+                  type="button"
+                  onClick={() => {
+                    setSelectedPeriod(selectedYear, m.month);
+                    setReportMode('monthly');
+                  }}
+                  className="w-full rounded-2xl p-2 text-left transition hover:bg-slate-50 dark:hover:bg-slate-800/50"
+                >
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">
+                      {formatShortMonth(m.month)}
+                    </span>
+                    <span
+                      className={`tabular-nums font-semibold ${
+                        positive
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-rose-600 dark:text-rose-400'
+                      }`}
+                    >
+                      {formatCurrency(m.netEarningsMinor, { showSign: true })}
+                    </span>
+                  </div>
+                  <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                    <div
+                      className={`h-full rounded-full transition-all ${
+                        positive ? 'bg-emerald-500' : 'bg-rose-500'
+                      }`}
+                      style={{ width: `${Math.max(pct, m.netEarningsMinor === 0 ? 0 : 4)}%` }}
+                    />
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}
