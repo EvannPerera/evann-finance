@@ -2,6 +2,8 @@ export type SyncStatus = 'pending' | 'synced' | 'conflict';
 
 export type AccountStatus = 'unsold' | 'sold';
 
+export type AccountTradeType = 'purchased' | 'resold';
+
 export type EntityType = 'account' | 'expense' | 'income';
 
 export interface BaseRecord {
@@ -16,8 +18,9 @@ export interface BaseRecord {
 }
 
 export interface CodmAccount extends BaseRecord {
+  tradeType: AccountTradeType;
   remark: string;
-  purchaseAmountMinor: number;
+  purchaseAmountMinor: number; // Purchase cost for 'purchased', Supplier cost for 'resold'
   purchasedAt: string;
   status: AccountStatus;
   sellingAmountMinor: number | null;
@@ -56,11 +59,15 @@ export type ThemeMode = 'dark' | 'light';
 export type NavTab = 'home' | 'accounts' | 'transactions' | 'reports';
 
 export interface PeriodSummary {
-  accountInvestmentMinor: number;
+  accountInvestmentMinor: number; // Personal capital invested in purchased accounts only
   purchasedCount: number;
-  salesRevenueMinor: number;
-  soldCount: number;
-  codmProfitMinor: number;
+  resoldSupplierCostMinor: number; // Supplier payments for resold accounts (cash outflow, not personal investment)
+  resoldCount: number;
+  salesRevenueMinor: number; // Combined sales revenue (purchased sales + reselling sales)
+  soldCount: number; // Combined sold + resold count
+  purchasedCodmProfitMinor: number;
+  resoldCodmProfitMinor: number;
+  codmProfitMinor: number; // Combined realized CODM profit
   otherIncomeMinor: number;
   otherIncomeCount: number;
   expensesMinor: number;
@@ -91,6 +98,7 @@ export interface MonthlyComparison {
 export type UnifiedTransactionKind =
   | 'account_purchase'
   | 'account_sale'
+  | 'account_resale'
   | 'expense'
   | 'income';
 
@@ -99,7 +107,8 @@ export interface UnifiedTransaction {
   sourceId: string;
   kind: UnifiedTransactionKind;
   remark: string;
-  amountMinor: number; // positive for inflow, negative for outflow in display context or signed
+  amountMinor: number;
+  supplierCostMinor?: number;
   signedCashFlowMinor: number;
   profitMinor?: number;
   occurredAt: string;
@@ -108,7 +117,7 @@ export interface UnifiedTransaction {
 
 export interface BackupPayload {
   app: 'EvannFinance';
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   exportedAt: string;
   currency: 'LKR';
   accounts: CodmAccount[];

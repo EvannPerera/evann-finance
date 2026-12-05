@@ -1,7 +1,8 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Table } from 'dexie';
-import { getActiveDatabase, type EvannFinanceDB } from '../db/database';
+import { generateRecordId, getActiveDatabase, type EvannFinanceDB } from '../db/database';
 import type {
+  AccountTradeType,
   BaseRecord,
   CodmAccount,
   EntityType,
@@ -26,6 +27,7 @@ export interface RemoteSyncAdapter {
 interface AccountRow {
   id: string;
   user_id: string;
+  trade_type?: string | null;
   remark: string;
   purchase_amount_minor: number;
   purchased_at: string;
@@ -36,6 +38,7 @@ interface AccountRow {
   updated_at: string;
   deleted_at: string | null;
   version: number;
+  sync_write_token?: string;
 }
 
 interface LedgerRow {
@@ -48,6 +51,7 @@ interface LedgerRow {
   updated_at: string;
   deleted_at: string | null;
   version: number;
+  sync_write_token?: string;
 }
 
 function normalizeIso(ts: string): string {
@@ -65,9 +69,22 @@ function sameTimestamp(a: string | null, b: string | null): boolean {
   return new Date(a).getTime() === new Date(b).getTime();
 }
 
-function fromAccountRow(row: AccountRow): CodmAccount {
+function parseTradeType(raw: string | null | undefined): AccountTradeType | null {
+  if (raw === undefined || raw === null || raw === 'purchased') return 'purchased';
+  if (raw === 'resold') return 'resold';
+  return null;
+}
+
+function fromAccountRow(row: AccountRow): CodmAccount | null {
+  const tradeType = parseTradeType(row.trade_type);
+  if (!tradeType) {
+    // Unknown future trade_type: do not coerce or overwrite
+    return null;
+  }
+
   return {
     id: row.id,
+    tradeType,
     remark: row.remark,
     purchaseAmountMinor: Number(row.purchase_amount_minor),
     purchasedAt: normalizeIso(row.purchased_at),
@@ -89,6 +106,7 @@ function toAccountRow(userId: string, record: CodmAccount): AccountRow {
   return {
     id: record.id,
     user_id: userId,
+    trade_type: record.tradeType ?? 'purchased',
     remark: record.remark,
     purchase_amount_minor: record.purchaseAmountMinor,
     purchased_at: record.purchasedAt,
@@ -99,6 +117,7 @@ function toAccountRow(userId: string, record: CodmAccount): AccountRow {
     updated_at: record.updatedAt,
     deleted_at: record.deletedAt,
     version: record.version,
+    sync_write_token: `v2:${generateRecordId()}`,
   };
 }
 
@@ -145,8 +164,12 @@ export function createSupabaseSyncAdapter(client: SupabaseClient): RemoteSyncAda
       if (expRes.error) throw new Error(expRes.error.message);
       if (incRes.error) throw new Error(incRes.error.message);
 
+      const accounts = ((accRes.data ?? []) as AccountRow[])
+        .map(fromAccountRow)
+        .filter((a): a is CodmAccount => a !== null);
+
       return {
-        accounts: ((accRes.data ?? []) as AccountRow[]).map(fromAccountRow),
+        accounts,
         expenses: ((expRes.data ?? []) as LedgerRow[]).map(fromLedgerRow),
         otherIncomes: ((incRes.data ?? []) as LedgerRow[]).map(fromLedgerRow),
       };
@@ -177,6 +200,7 @@ export function createSupabaseSyncAdapter(client: SupabaseClient): RemoteSyncAda
 
 function accountsEqual(a: CodmAccount, b: CodmAccount): boolean {
   return (
+    (a.tradeType ?? 'purchased') === (b.tradeType ?? 'purchased') &&
     a.remark === b.remark &&
     a.purchaseAmountMinor === b.purchaseAmountMinor &&
     sameTimestamp(a.purchasedAt, b.purchasedAt) &&
@@ -211,7 +235,7 @@ async function syncEntityCollection<T extends BaseRecord>(
   isEqual: (a: T, b: T) => boolean,
   database: EvannFinanceDB,
   now: string,
-): Promise<{ pushed: number; pulled: number; conflicts: number }> {
+): Promise<{ pushed: number; pulled: number; conflicts: number; errors: string[] }> {
   const localItems = await table.toArray();
   const localMap = new Map<string, T>();
   for (const item of localItems) {
@@ -220,7 +244,6 @@ async function syncEntityCollection<T extends BaseRecord>(
 
   const remoteMap = new Map<string, T>();
   for (const item of remoteItems) {
-    // Deduplicate remote items by unique ID
     if (!remoteMap.has(item.id)) {
       remoteMap.set(item.id, item);
     }
@@ -230,6 +253,7 @@ async function syncEntityCollection<T extends BaseRecord>(
   let pushed = 0;
   let pulled = 0;
   let conflicts = 0;
+  const errors: string[] = [];
 
   for (const id of allIds) {
     const local = localMap.get(id);
@@ -247,21 +271,24 @@ async function syncEntityCollection<T extends BaseRecord>(
     }
 
     if (local && !remote) {
-      // If created offline and deleted offline before ever syncing, remove tombstone cleanly
       if (local.deletedAt !== null && local.serverVersion === null) {
         await table.delete(local.id);
         continue;
       }
 
       if (local.syncStatus === 'pending') {
-        await pushRemote(local);
-        await table.put({
-          ...local,
-          syncStatus: 'synced',
-          serverVersion: local.version,
-          lastSyncedAt: now,
-        });
-        pushed += 1;
+        try {
+          await pushRemote(local);
+          await table.put({
+            ...local,
+            syncStatus: 'synced',
+            serverVersion: local.version,
+            lastSyncedAt: now,
+          });
+          pushed += 1;
+        } catch (err) {
+          errors.push(err instanceof Error ? err.message : 'Failed to push record.');
+        }
       }
       continue;
     }
@@ -275,7 +302,8 @@ async function syncEntityCollection<T extends BaseRecord>(
       if (local.syncStatus === 'synced') {
         if (
           remote.version > (local.serverVersion ?? 0) ||
-          !sameTimestamp(remote.updatedAt, local.updatedAt)
+          !sameTimestamp(remote.updatedAt, local.updatedAt) ||
+          !isEqual(local as never, remote as never)
         ) {
           await table.put({
             ...remote,
@@ -288,23 +316,25 @@ async function syncEntityCollection<T extends BaseRecord>(
         continue;
       }
 
-      // local.syncStatus === 'pending'
       const remoteChanged =
         local.serverVersion === null || remote.version !== local.serverVersion;
 
       if (!remoteChanged) {
-        await pushRemote(local);
-        await table.put({
-          ...local,
-          syncStatus: 'synced',
-          serverVersion: local.version,
-          lastSyncedAt: now,
-        });
-        pushed += 1;
+        try {
+          await pushRemote(local);
+          await table.put({
+            ...local,
+            syncStatus: 'synced',
+            serverVersion: local.version,
+            lastSyncedAt: now,
+          });
+          pushed += 1;
+        } catch (err) {
+          errors.push(err instanceof Error ? err.message : 'Failed to push update.');
+        }
         continue;
       }
 
-      // Both changed since last sync
       if (isEqual(local as never, remote as never)) {
         const mergedVersion = Math.max(local.version, remote.version);
         await table.put({
@@ -317,7 +347,6 @@ async function syncEntityCollection<T extends BaseRecord>(
         continue;
       }
 
-      // Genuine conflict: never silently overwrite!
       const conflictId = `${entityType}:${id}`;
       const conflictRecord: SyncConflict = {
         id: conflictId,
@@ -338,13 +367,11 @@ async function syncEntityCollection<T extends BaseRecord>(
     }
   }
 
-  return { pushed, pulled, conflicts };
+  return { pushed, pulled, conflicts, errors };
 }
 
 /**
  * Runs a full bidirectional synchronization pass against a RemoteSyncAdapter.
- * Prevents duplicates by unique ID, preserves deletion tombstones until acknowledged,
- * and flags conflicting modifications instead of silently overwriting data.
  */
 export async function runSync(
   userId: string,
@@ -383,6 +410,11 @@ export async function runSync(
     database,
     now,
   );
+
+  const allErrors = [...accRes.errors, ...expRes.errors, ...incRes.errors];
+  if (allErrors.length > 0) {
+    throw new Error(allErrors[0]);
+  }
 
   const totalConflicts = await database.syncConflicts.count();
 

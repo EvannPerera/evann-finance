@@ -1,9 +1,9 @@
 import type {
   CodmAccount,
-  Expense,
   MetricDelta,
   MonthlyComparison,
   OtherIncome,
+  Expense,
   PeriodSummary,
   UnifiedTransaction,
 } from '../types/finance';
@@ -15,8 +15,12 @@ import {
   isInLocalYear,
 } from './dates';
 
+export function isResoldAccount(account: Pick<CodmAccount, 'tradeType'>): boolean {
+  return (account.tradeType ?? 'purchased') === 'resold';
+}
+
 /**
- * Computes realized profit or loss in minor units for a sold CODM account.
+ * Computes realized profit or loss in minor units for a sold or resold CODM account.
  * Returns null if the account is still unsold.
  */
 export function getAccountProfitMinor(account: CodmAccount): number | null {
@@ -27,6 +31,11 @@ export function getAccountProfitMinor(account: CodmAccount): number | null {
 }
 
 function isAccountUnsoldAsOf(account: CodmAccount, periodEndMs: number): boolean {
+  // Reselling records never enter unsold inventory
+  if (isResoldAccount(account)) {
+    return false;
+  }
+
   const purchasedMs = new Date(account.purchasedAt).getTime();
   if (Number.isNaN(purchasedMs) || purchasedMs > periodEndMs) {
     return false;
@@ -57,13 +66,29 @@ function summarizePeriod(
 
   let accountInvestmentMinor = 0;
   let purchasedCount = 0;
+  let resoldSupplierCostMinor = 0;
+  let resoldCount = 0;
   let salesRevenueMinor = 0;
   let soldCount = 0;
-  let codmProfitMinor = 0;
+  let purchasedCodmProfitMinor = 0;
+  let resoldCodmProfitMinor = 0;
   let unsoldInventoryValueMinor = 0;
   let unsoldInventoryCount = 0;
 
   for (const acc of activeAccounts) {
+    if (isResoldAccount(acc)) {
+      const eventAt = acc.soldAt ?? acc.purchasedAt;
+      if (acc.sellingAmountMinor !== null && matchesPeriod(eventAt)) {
+        salesRevenueMinor += acc.sellingAmountMinor;
+        resoldSupplierCostMinor += acc.purchaseAmountMinor;
+        resoldCodmProfitMinor += acc.sellingAmountMinor - acc.purchaseAmountMinor;
+        resoldCount += 1;
+        soldCount += 1;
+      }
+      continue;
+    }
+
+    // Standard purchased account
     if (matchesPeriod(acc.purchasedAt)) {
       accountInvestmentMinor += acc.purchaseAmountMinor;
       purchasedCount += 1;
@@ -76,7 +101,7 @@ function summarizePeriod(
       matchesPeriod(acc.soldAt)
     ) {
       salesRevenueMinor += acc.sellingAmountMinor;
-      codmProfitMinor += acc.sellingAmountMinor - acc.purchaseAmountMinor;
+      purchasedCodmProfitMinor += acc.sellingAmountMinor - acc.purchaseAmountMinor;
       soldCount += 1;
     }
 
@@ -85,6 +110,8 @@ function summarizePeriod(
       unsoldInventoryCount += 1;
     }
   }
+
+  const codmProfitMinor = purchasedCodmProfitMinor + resoldCodmProfitMinor;
 
   let otherIncomeMinor = 0;
   let otherIncomeCount = 0;
@@ -106,13 +133,21 @@ function summarizePeriod(
 
   const netEarningsMinor = codmProfitMinor + otherIncomeMinor - expensesMinor;
   const cashFlowMinor =
-    salesRevenueMinor + otherIncomeMinor - accountInvestmentMinor - expensesMinor;
+    salesRevenueMinor +
+    otherIncomeMinor -
+    accountInvestmentMinor -
+    resoldSupplierCostMinor -
+    expensesMinor;
 
   return {
     accountInvestmentMinor,
     purchasedCount,
+    resoldSupplierCostMinor,
+    resoldCount,
     salesRevenueMinor,
     soldCount,
+    purchasedCodmProfitMinor,
+    resoldCodmProfitMinor,
     codmProfitMinor,
     otherIncomeMinor,
     otherIncomeCount,
@@ -232,7 +267,7 @@ export function calculateMonthlyComparison(
 
 /**
  * Builds a unified chronological ledger of all financial events (account purchases, account sales,
- * personal expenses, and other income) sorted newest-first.
+ * account resales, personal expenses, and other income) sorted newest-first.
  */
 export function buildUnifiedTransactions(
   accounts: CodmAccount[],
@@ -243,6 +278,25 @@ export function buildUnifiedTransactions(
 
   for (const acc of accounts) {
     if (acc.deletedAt) continue;
+
+    if (isResoldAccount(acc)) {
+      if (acc.sellingAmountMinor !== null) {
+        const netMinor = acc.sellingAmountMinor - acc.purchaseAmountMinor;
+        items.push({
+          id: `resale:${acc.id}`,
+          sourceId: acc.id,
+          kind: 'account_resale',
+          remark: acc.remark,
+          amountMinor: acc.sellingAmountMinor,
+          supplierCostMinor: acc.purchaseAmountMinor,
+          signedCashFlowMinor: netMinor,
+          profitMinor: netMinor,
+          occurredAt: acc.soldAt ?? acc.purchasedAt,
+          syncStatus: acc.syncStatus,
+        });
+      }
+      continue;
+    }
 
     items.push({
       id: `purchase:${acc.id}`,

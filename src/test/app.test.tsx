@@ -69,6 +69,37 @@ describe('Évann Finance UI integration', () => {
     });
   });
 
+  it('records a resold CODM account with live profit preview, Resold badge, zero personal investment, and no Undo Sale', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole('button', { name: /Resell Account/i }));
+    await user.type(screen.getByLabelText('Remark'), 'Resell Mythic BP');
+    await user.type(screen.getByLabelText('Supplier Cost (LKR)'), '40000');
+    await user.type(screen.getByLabelText('Selling Price (LKR)'), '55000');
+
+    expect(screen.getByText('+LKR 15,000')).toBeInTheDocument();
+    expect(screen.getByText(/Personal investment: LKR 0/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    // Dashboard shows LKR 0 CODM Purchases, LKR 55,000 Sales Revenue, +LKR 15,000 Earnings/Cash Flow, 1 resold
+    await waitFor(() => {
+      expect(screen.getByText('LKR 55,000')).toBeInTheDocument();
+      expect(screen.getByText('1 resold')).toBeInTheDocument();
+      expect(screen.getByText('0 bought this month')).toBeInTheDocument();
+    });
+
+    // Accounts view shows Resold tab & Resold badge, Supplier Cost, and NO Undo Sale button
+    await user.click(screen.getByRole('button', { name: 'Accounts' }));
+    const resoldTab = await screen.findByRole('button', { name: /^Resold \(1\)$/i });
+    await user.click(resoldTab);
+
+    expect(await screen.findByText('Resell Mythic BP')).toBeInTheDocument();
+    expect(screen.getByText('Supplier Cost')).toBeInTheDocument();
+    expect(screen.getByText('LKR 40,000')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Undo Sale/i })).not.toBeInTheDocument();
+  });
+
   it('toggles dark/light theme, hides public signup, and shows Safari PWA install instructions in Settings', async () => {
     const configSpy = vi.spyOn(supabaseMod, 'isSupabaseConfigured').mockReturnValue(true);
     vi.spyOn(supabaseMod, 'getSupabaseClient').mockReturnValue(null);

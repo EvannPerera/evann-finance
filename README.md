@@ -19,10 +19,9 @@ A minimalist, local-first personal finance and CODM account trading ledger built
 
 - **Local-First Offline Operation**: Every record is persisted immediately in browser **IndexedDB** (`Dexie.js`). Works 100% offline with zero network dependency or mandatory cloud configuration.
 - **Dashboard & Period Switching**: Automatic monthly financial summary (`LKR` default), previous-month comparisons, 4 one-tap quick actions (`Buy Account`, `Add Expense`, `Add Income`, `Unsold Accounts`), recent activity, and month/year switching.
-- **CODM Account Trading**:
-  - Purchase tracking with only `Remark` + `Purchase Amount` (auto-generated UUID, device-local timestamp, optional date override, `unsold` status).
-  - One-step `Mark as Sold` requiring only `Selling Amount`, automatically computing realized Profit/Loss (`Selling − Purchase`).
-  - Filterable views (`All`, `Unsold`, `Sold`), remark search, inline editing, delete confirmation, and `Undo Sale`.
+- **CODM Account Trading & Reselling**:
+  - **Purchased Accounts**: record purchases with only `Remark` + `Purchase Amount` (auto-generated UUID, device-local timestamp, optional date override, `unsold` status), `Mark as Sold` requiring only `Selling Amount`, `Undo Sale`, search, and delete confirmation.
+  - **Resold Accounts (No Upfront Personal Capital)**: dedicated `Resell Account` quick action requiring only `Remark`, `Supplier Cost`, and `Selling Price` with live Profit/Loss preview, `Resold` badge/filter, and monthly breakdown (`Purchased P/L`, `Reselling P/L`, `Combined P/L`, and resold count). Reselling records never enter unsold inventory or personal investment totals.
 - **Expenses & Other Income**: Minimal `Remark` + `Amount` forms with quick-tap expense chips (`Fuel`, `Gym fees`, `Food`, `Party`, `Shopping`, `Subscriptions`), search, history, edit, and delete. Account sales are never duplicated as other income.
 - **Accurate Reporting**: Monthly and yearly financial statements, 12-month visual breakdown, and period-end unsold inventory valuation.
 - **Optional Private Cloud Sync (Supabase)**: Provisioned email/password sign-in (public registration disabled), per-user IndexedDB isolation, soft-delete tombstones, duplicate prevention by UUID, and non-destructive conflict resolution.
@@ -82,9 +81,9 @@ flowchart LR
 
 ## Database Architecture
 
-Supabase PostgreSQL tables defined in [`supabase/migrations/001_initial_schema.sql`](supabase/migrations/001_initial_schema.sql) and [`supabase/migrations/002_grant_authenticated_privileges.sql`](supabase/migrations/002_grant_authenticated_privileges.sql):
+Supabase PostgreSQL tables defined in [`supabase/migrations/001_initial_schema.sql`](supabase/migrations/001_initial_schema.sql) (plus incremental migrations `002`–`004` in [`supabase/migrations/`](supabase/migrations)):
 
-- `public.codm_accounts`: `id (uuid PK)`, `user_id (uuid FK -> auth.users)`, `remark`, `purchase_amount_minor (bigint > 0)`, `purchased_at (timestamptz)`, `status ('unsold' | 'sold')`, `selling_amount_minor (bigint)`, `sold_at (timestamptz)`, `created_at`, `updated_at`, `deleted_at`, `version`.
+- `public.codm_accounts`: `id (uuid PK)`, `user_id (uuid FK -> auth.users)`, `trade_type ('purchased' | 'resold')`, `remark`, `purchase_amount_minor (bigint > 0)`, `purchased_at (timestamptz)`, `status ('unsold' | 'sold')`, `selling_amount_minor (bigint)`, `sold_at (timestamptz)`, `created_at`, `updated_at`, `deleted_at`, `version`, `sync_write_token` (per-write compatibility guard protecting reselling records from outdated cached clients).
 - `public.expenses`: `id (uuid PK)`, `user_id`, `remark`, `amount_minor (bigint > 0)`, `occurred_at`, `created_at`, `updated_at`, `deleted_at`, `version`.
 - `public.other_incomes`: `id (uuid PK)`, `user_id`, `remark`, `amount_minor (bigint > 0)`, `occurred_at`, `created_at`, `updated_at`, `deleted_at`, `version`.
 
@@ -94,12 +93,12 @@ Supabase PostgreSQL tables defined in [`supabase/migrations/001_initial_schema.s
 
 All monetary values are stored and summed as **integer minor units** (`1 LKR = 100 cents`) to eliminate floating-point drift, and grouped using **device-local calendar dates** (`getFullYear()`, `getMonth() + 1`).
 
-- **Monthly Account Investment** = Sum of `purchaseAmountMinor` for accounts purchased in the selected local month.
-- **Monthly Sales Revenue** = Sum of `sellingAmountMinor` for accounts sold in the selected local month.
-- **Realized CODM Profit / Loss** = Sum of `(sellingAmountMinor − purchaseAmountMinor)` for accounts sold in the selected local month, regardless of purchase month.
+- **Monthly Account Investment (Purchased)** = Sum of `purchaseAmountMinor` for purchased accounts bought in the selected local month (excludes reselling supplier costs).
+- **Monthly Sales Revenue** = Sum of `sellingAmountMinor` for sold purchased accounts and resold accounts in the selected local month.
+- **Realized CODM Profit / Loss** = `Purchased Account Profit + Reselling Profit`, where each sold/resold account contributes `(sellingAmountMinor − purchaseAmountMinor)`.
 - **Net Monthly Earnings** = `Realized CODM Profit + Other Income − Personal Expenses`.
-- **Monthly Cash Flow** = `Sales Revenue + Other Income − Account Purchases − Personal Expenses`.
-- **Unsold Inventory Value** = Sum of `purchaseAmountMinor` for accounts purchased on or before period end and not yet sold as of period end. Unsold inventory is never treated as a realized loss.
+- **Monthly Cash Flow** = `Sales Revenue + Other Income − Account Purchases − Reselling Supplier Payments − Personal Expenses`.
+- **Unsold Inventory Value** = Sum of `purchaseAmountMinor` for purchased accounts not yet sold as of period end. Unsold inventory and reselling records are never treated as a realized loss or unsold capital respectively.
 
 ---
 
@@ -149,12 +148,12 @@ npm test            # vitest run
 npm run build       # tsc -b && vite build
 ```
 
-**Verified Automated Test Results (22/22 passing across 5 suites)**:
+**Verified Automated Test Results (28/28 passing across 5 suites)**:
 - `src/test/currency-dates.test.ts` (6 tests): minor-unit parsing, negative/invalid rejection, LKR formatting, local calendar grouping without UTC shift, `datetime-local` round-trips, year boundaries.
-- `src/test/calculations.test.ts` (4 tests): individual account P/L, cross-month purchase/sale accounting, period-end unsold inventory valuation, year-boundary comparisons, soft-delete exclusion.
-- `src/test/database-sync.test.ts` (7 tests): IndexedDB CRUD, undo sale, JSON backup validation/deduplication, sync push/pull, conflict detection & explicit resolution, per-user IndexedDB isolation, sign-out preservation of unsynced/conflicted records, and `+00:00` vs `Z` timestamp normalization.
+- `src/test/calculations.test.ts` (5 tests): individual account P/L, cross-month purchase/sale accounting, reselling profit/loss & mixed monthly cash flow totals, period-end unsold inventory valuation, year-boundary comparisons, soft-delete exclusion.
+- `src/test/database-sync.test.ts` (11 tests): IndexedDB CRUD, Dexie v1→v2 upgrade without data loss, reselling CRUD & `Undo Sale` guard, JSON v1/v2 backup validation/deduplication, sync push/pull, conflict detection & resolution, per-user IndexedDB isolation, sign-out preservation, self-healing misclassification, rejected-write error isolation, and `+00:00` vs `Z` timestamp normalization.
 - `src/test/responsive-modal.test.tsx` (2 tests): crisp opaque header without `backdrop-blur`, `VisualViewport` keyboard-aware modal resizing, `Save` accessibility, unsaved state preservation, body scroll lock, and listener cleanup.
-- `src/test/app.test.tsx` (3 tests): end-to-end UI buy/sell/expense dashboard math, theme toggle, public signup removal verification, local-only mode without Supabase credentials, and Safari PWA instructions.
+- `src/test/app.test.tsx` (4 tests): end-to-end UI buy/sell/expense & reselling flows, live profit preview, `Resold` badge/filter, theme toggle, public signup removal verification, local-only mode without Supabase credentials, and Safari PWA instructions.
 
 ---
 

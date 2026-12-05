@@ -4,6 +4,7 @@ import {
   ArrowUpRight,
   Edit3,
   Plus,
+  Repeat,
   Search,
   Trash2,
   X,
@@ -49,7 +50,8 @@ export function TransactionsView() {
       if (
         filter === 'codm' &&
         tx.kind !== 'account_purchase' &&
-        tx.kind !== 'account_sale'
+        tx.kind !== 'account_sale' &&
+        tx.kind !== 'account_resale'
       ) {
         return false;
       }
@@ -198,7 +200,9 @@ export function TransactionsView() {
                   ? 'Other Income'
                   : tx.kind === 'account_purchase'
                     ? 'CODM Purchase'
-                    : 'CODM Sale';
+                    : tx.kind === 'account_resale'
+                      ? 'Resold Account'
+                      : 'CODM Sale';
 
             return (
               <div
@@ -208,12 +212,16 @@ export function TransactionsView() {
                 <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3">
                   <div
                     className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
-                      isInflow
-                        ? 'bg-emerald-500/15 text-emerald-500'
-                        : 'bg-rose-500/15 text-rose-500'
+                      tx.kind === 'account_resale'
+                        ? 'bg-indigo-500/15 text-indigo-500'
+                        : isInflow
+                          ? 'bg-emerald-500/15 text-emerald-500'
+                          : 'bg-rose-500/15 text-rose-500'
                     }`}
                   >
-                    {isInflow ? (
+                    {tx.kind === 'account_resale' ? (
+                      <Repeat className="h-4 w-4" />
+                    ) : isInflow ? (
                       <ArrowDownLeft className="h-4 w-4" />
                     ) : (
                       <ArrowUpRight className="h-4 w-4" />
@@ -240,16 +248,23 @@ export function TransactionsView() {
                     >
                       {formatCurrency(tx.signedCashFlowMinor, { showSign: true })}
                     </p>
-                    {tx.profitMinor !== undefined && (
-                      <p
-                        className={`tabular-nums text-[11px] ${
-                          tx.profitMinor >= 0
-                            ? 'text-emerald-600/80 dark:text-emerald-400/80'
-                            : 'text-rose-600/80 dark:text-rose-400/80'
-                        }`}
-                      >
-                        P/L {formatCurrency(tx.profitMinor, { showSign: true })}
+                    {tx.kind === 'account_resale' && tx.supplierCostMinor !== undefined ? (
+                      <p className="tabular-nums text-[11px] text-slate-500 dark:text-slate-400">
+                        Sale {formatCurrency(tx.amountMinor)} · Cost{' '}
+                        {formatCurrency(tx.supplierCostMinor)}
                       </p>
+                    ) : (
+                      tx.profitMinor !== undefined && (
+                        <p
+                          className={`tabular-nums text-[11px] ${
+                            tx.profitMinor >= 0
+                              ? 'text-emerald-600/80 dark:text-emerald-400/80'
+                              : 'text-rose-600/80 dark:text-rose-400/80'
+                          }`}
+                        >
+                          P/L {formatCurrency(tx.profitMinor, { showSign: true })}
+                        </p>
+                      )
                     )}
                   </div>
 
@@ -281,7 +296,9 @@ export function TransactionsView() {
         title="Delete record?"
         description={
           pendingDelete
-            ? pendingDelete.kind === 'account_purchase' || pendingDelete.kind === 'account_sale'
+            ? pendingDelete.kind === 'account_purchase' ||
+              pendingDelete.kind === 'account_sale' ||
+              pendingDelete.kind === 'account_resale'
               ? `Deleting "${pendingDelete.remark}" will remove the entire CODM account record.`
               : `Delete "${pendingDelete.remark}" (${formatCurrency(pendingDelete.amountMinor)})?`
             : ''

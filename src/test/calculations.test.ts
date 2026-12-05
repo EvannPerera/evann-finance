@@ -16,6 +16,7 @@ function makeAccount(overrides: Partial<CodmAccount>): CodmAccount {
   const now = new Date().toISOString();
   return {
     id: overrides.id ?? 'acc-1',
+    tradeType: overrides.tradeType ?? 'purchased',
     remark: overrides.remark ?? 'Mythic Account',
     purchaseAmountMinor: overrides.purchaseAmountMinor ?? 1000000, // 10,000 LKR
     purchasedAt: overrides.purchasedAt ?? now,
@@ -221,5 +222,96 @@ describe('financial calculation engine', () => {
       'account_sale',
       'income',
     ]);
+  });
+
+  it('computes reselling profit, loss, cash flow, and mixed purchased/resold monthly totals accurately', () => {
+    const accounts: CodmAccount[] = [
+      // Resold at profit: supplier 40,000, sell 55,000 -> +15,000 profit, 0 personal investment
+      makeAccount({
+        id: 'resell-profit',
+        tradeType: 'resold',
+        remark: 'Resell Mythic BP',
+        purchaseAmountMinor: 4_000_000,
+        purchasedAt: makeLocalIso(2026, 6, 5),
+        status: 'sold',
+        sellingAmountMinor: 5_500_000,
+        soldAt: makeLocalIso(2026, 6, 5),
+      }),
+      // Resold at loss: supplier 20,000, sell 17,500 -> -2,500 loss
+      makeAccount({
+        id: 'resell-loss',
+        tradeType: 'resold',
+        remark: 'Resell Quick Loss',
+        purchaseAmountMinor: 2_000_000,
+        purchasedAt: makeLocalIso(2026, 6, 8),
+        status: 'sold',
+        sellingAmountMinor: 1_750_000,
+        soldAt: makeLocalIso(2026, 6, 8),
+      }),
+      // Purchased & sold same month: buy 10,000, sell 14,000 -> +4,000 purchased profit
+      makeAccount({
+        id: 'purchased-sold',
+        tradeType: 'purchased',
+        remark: 'Bought & Sold Ghost',
+        purchaseAmountMinor: 1_000_000,
+        purchasedAt: makeLocalIso(2026, 6, 10),
+        status: 'sold',
+        sellingAmountMinor: 1_400_000,
+        soldAt: makeLocalIso(2026, 6, 12),
+      }),
+      // Purchased & still unsold: buy 8,000 -> 8,000 personal investment + 8,000 unsold capital
+      makeAccount({
+        id: 'purchased-unsold',
+        tradeType: 'purchased',
+        remark: 'Held Inventory',
+        purchaseAmountMinor: 800_000,
+        purchasedAt: makeLocalIso(2026, 6, 15),
+        status: 'unsold',
+      }),
+    ];
+
+    const expenses = [
+      makeExpense({ id: 'exp-1', amountMinor: 500_000, occurredAt: makeLocalIso(2026, 6, 20) }),
+    ];
+    const incomes = [
+      makeIncome({ id: 'inc-1', amountMinor: 300_000, occurredAt: makeLocalIso(2026, 6, 22) }),
+    ];
+
+    const june = calculateMonthlySummary(accounts, expenses, incomes, 2026, 6);
+
+    // Personal capital invested excludes reselling supplier costs (only 10,000 + 8,000 = 18,000)
+    expect(june.accountInvestmentMinor).toBe(1_800_000);
+    expect(june.purchasedCount).toBe(2);
+
+    // Reselling supplier costs tracked separately (40,000 + 20,000 = 60,000)
+    expect(june.resoldSupplierCostMinor).toBe(6_000_000);
+    expect(june.resoldCount).toBe(2);
+
+    // Sales revenue combines purchased sales (14,000) + reselling sales (55,000 + 17,500) = 86,500
+    expect(june.salesRevenueMinor).toBe(8_650_000);
+    expect(june.soldCount).toBe(3);
+
+    // Profits: purchased = +4,000; resold = +15,000 - 2,500 = +12,500; combined = +16,500
+    expect(june.purchasedCodmProfitMinor).toBe(400_000);
+    expect(june.resoldCodmProfitMinor).toBe(1_250_000);
+    expect(june.codmProfitMinor).toBe(1_650_000);
+
+    // Personal expenses exclude supplier payments (only 5,000)
+    expect(june.expensesMinor).toBe(500_000);
+
+    // Net Earnings = 16,500 + 3,000 - 5,000 = +14,500
+    expect(june.netEarningsMinor).toBe(1_450_000);
+
+    // Cash Flow = 86,500 + 3,000 - 18,000 - 60,000 - 5,000 = +6,500
+    expect(june.cashFlowMinor).toBe(650_000);
+
+    // Unsold inventory excludes reselling (only 8,000)
+    expect(june.unsoldInventoryValueMinor).toBe(800_000);
+    expect(june.unsoldInventoryCount).toBe(1);
+
+    // Unified ledger emits account_resale without duplicating as account_purchase
+    const ledger = buildUnifiedTransactions(accounts, expenses, incomes);
+    expect(ledger.filter((t) => t.kind === 'account_resale')).toHaveLength(2);
+    expect(ledger.filter((t) => t.kind === 'account_purchase')).toHaveLength(2);
   });
 });

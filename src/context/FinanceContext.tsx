@@ -29,11 +29,12 @@ import type {
   ThemeMode,
 } from '../types/finance';
 
-export type AccountsFilter = 'all' | 'unsold' | 'sold';
+export type AccountsFilter = 'all' | 'unsold' | 'sold' | 'resold';
 
 export type ModalState =
   | null
   | { type: 'buy_account' }
+  | { type: 'resell_account' }
   | { type: 'add_expense' }
   | { type: 'add_income' }
   | { type: 'sell_account'; account: CodmAccount }
@@ -117,6 +118,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const [lastSyncResult, setLastSyncResult] = useState<SyncRunResult | null>(null);
   const syncInFlightRef = useRef(false);
   const lastAutoSyncedUserRef = useRef<string | null>(null);
+  const pendingSyncCountRef = useRef(0);
+  const syncBlockedPendingRef = useRef<number | null>(null);
 
   // Strictly isolate IndexedDB per authenticated user ID (or local-only scope when signed out)
   const activeDb = useMemo(() => setActiveDatabaseUser(user?.id ?? null), [user?.id]);
@@ -134,6 +137,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     () =>
       rawAccounts
         .filter((a) => !a.deletedAt)
+        .map((a) => ({ ...a, tradeType: a.tradeType ?? 'purchased' }))
         .sort((a, b) => new Date(b.purchasedAt).getTime() - new Date(a.purchasedAt).getTime()),
     [rawAccounts],
   );
@@ -160,6 +164,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     return countPending(rawAccounts) + countPending(rawExpenses) + countPending(rawIncomes);
   }, [rawAccounts, rawExpenses, rawIncomes]);
 
+  useEffect(() => {
+    pendingSyncCountRef.current = pendingSyncCount;
+  }, [pendingSyncCount]);
+
   // Apply theme attribute & PWA status bar theme-color
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -182,7 +190,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
   // Online / offline listeners
   useEffect(() => {
-    const onOnline = () => setIsOnline(true);
+    const onOnline = () => {
+      syncBlockedPendingRef.current = null;
+      setIsOnline(true);
+    };
     const onOffline = () => setIsOnline(false);
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
@@ -265,10 +276,12 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       const targetDb = setActiveDatabaseUser(user.id);
       const adapter = createSupabaseSyncAdapter(client);
       const result = await runSync(user.id, adapter, targetDb);
+      syncBlockedPendingRef.current = null;
       setLastSyncResult(result);
       setLastSyncedAt(result.syncedAt);
       await setSetting('lastSyncedAt', result.syncedAt, targetDb);
     } catch (err) {
+      syncBlockedPendingRef.current = pendingSyncCountRef.current;
       setSyncError(err instanceof Error ? err.message : 'Synchronization failed.');
     } finally {
       syncInFlightRef.current = false;
@@ -281,7 +294,13 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     if (!user || !isOnline || !supabaseConfigured) {
       return;
     }
-    if (lastAutoSyncedUserRef.current !== user.id || pendingSyncCount > 0) {
+    const isNewSession = lastAutoSyncedUserRef.current !== user.id;
+    const hasNewPendingWork =
+      pendingSyncCount > 0 &&
+      (syncBlockedPendingRef.current === null ||
+        pendingSyncCount > syncBlockedPendingRef.current);
+
+    if (isNewSession || hasNewPendingWork) {
       lastAutoSyncedUserRef.current = user.id;
       void syncNow();
     }

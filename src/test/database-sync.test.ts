@@ -1,3 +1,4 @@
+import Dexie from 'dexie';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { exportBackupPayload, importBackupPayload } from '../db/backup';
 import {
@@ -6,6 +7,7 @@ import {
   createAccount,
   createExpense,
   createOtherIncome,
+  createResoldAccount,
   deleteAccount,
   deleteExpense,
   deleteOtherIncome,
@@ -357,5 +359,176 @@ describe('IndexedDB persistence, CRUD, backup, and sync', () => {
     expect(second.pulledCount).toBe(0);
     expect(second.conflictCount).toBe(0);
     expect((await testDb.expenses.get(exp.id))?.syncStatus).toBe('synced');
+  });
+
+  it('creates, edits, deletes, syncs resold accounts, blocks Undo Sale on resold records, and imports v1 backups seamlessly', async () => {
+    const resold = await createResoldAccount(
+      {
+        remark: 'Resold Mythic DLQ',
+        supplierCostMinor: 4_000_000,
+        sellingPriceMinor: 5_500_000,
+      },
+      testDb,
+    );
+
+    expect(resold.tradeType).toBe('resold');
+    expect(resold.status).toBe('sold');
+    expect(resold.purchaseAmountMinor).toBe(4_000_000);
+    expect(resold.sellingAmountMinor).toBe(5_500_000);
+
+    // Undo Sale must be forbidden for reselling records
+    await expect(undoAccountSale(resold.id, testDb)).rejects.toThrow(
+      /cannot undo sale on a reselling record/i,
+    );
+
+    // Edit resold record preserves tradeType and updates both timestamps cleanly
+    const edited = await updateAccount(
+      {
+        id: resold.id,
+        remark: 'Resold Mythic DLQ v2',
+        purchaseAmountMinor: 4_200_000,
+        purchasedAt: resold.purchasedAt,
+        sellingAmountMinor: 5_800_000,
+      },
+      testDb,
+    );
+    expect(edited.tradeType).toBe('resold');
+    expect(edited.status).toBe('sold');
+    expect(edited.sellingAmountMinor).toBe(5_800_000);
+
+    // Sync resold record
+    const { adapter, store } = createMemoryAdapter();
+    const syncRes = await runSync('user-resell', adapter, testDb);
+    expect(syncRes.pushedCount).toBe(1);
+    expect(store.accounts[0].tradeType).toBe('resold');
+
+    // Export v2 backup and re-import
+    const v2Payload = await exportBackupPayload(testDb);
+    expect(v2Payload.schemaVersion).toBe(2);
+    expect(v2Payload.accounts[0].tradeType).toBe('resold');
+
+    // Backward-compatible import of legacy v1 backup (without tradeType)
+    const legacyV1Backup = {
+      app: 'EvannFinance',
+      schemaVersion: 1,
+      exportedAt: new Date().toISOString(),
+      currency: 'LKR',
+      accounts: [
+        {
+          id: 'legacy-acc-1',
+          remark: 'Legacy Purchased Account',
+          purchaseAmountMinor: 900_000,
+          purchasedAt: new Date().toISOString(),
+          status: 'unsold',
+          sellingAmountMinor: null,
+          soldAt: null,
+        },
+      ],
+      expenses: [],
+      otherIncomes: [],
+    };
+    const imported = await importBackupPayload(legacyV1Backup, testDb);
+    expect(imported.accounts).toBe(1);
+    const restoredLegacy = await testDb.accounts.get('legacy-acc-1');
+    expect(restoredLegacy?.tradeType).toBe('purchased');
+  });
+
+  it('upgrades IndexedDB v1 records to v2 without data loss and backfills tradeType=purchased', async () => {
+    const dbName = `EvannUpgradeTest_${Math.random().toString(36).slice(2)}`;
+    const legacyDb = new Dexie(dbName);
+    legacyDb.version(1).stores({
+      accounts: 'id, status, purchasedAt, soldAt, updatedAt, deletedAt, syncStatus',
+      expenses: 'id, occurredAt, updatedAt, deletedAt, syncStatus',
+      otherIncomes: 'id, occurredAt, updatedAt, deletedAt, syncStatus',
+      syncConflicts: 'id, entityType, entityId, detectedAt',
+      settings: 'key',
+    });
+    await legacyDb.open();
+    await legacyDb.table('accounts').add({
+      id: 'v1-acc',
+      remark: 'Existing V1 Account',
+      purchaseAmountMinor: 1_000_000,
+      purchasedAt: new Date().toISOString(),
+      status: 'unsold',
+      sellingAmountMinor: null,
+      soldAt: null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'synced',
+      lastSyncedAt: null,
+      serverVersion: 1,
+    });
+    legacyDb.close();
+
+    const upgradedDb = new EvannFinanceDB(dbName);
+    await upgradedDb.open();
+    const migrated = await upgradedDb.accounts.get('v1-acc');
+    expect(migrated).toBeDefined();
+    expect(migrated?.remark).toBe('Existing V1 Account');
+    expect(migrated?.tradeType).toBe('purchased');
+    await upgradedDb.delete();
+  });
+
+  it('self-heals local synced account misclassified by an older client upon v1.0.2 sync', async () => {
+    const now = new Date().toISOString();
+    const remoteResold: CodmAccount = {
+      id: 'resold-healed-1',
+      tradeType: 'resold',
+      remark: 'Resold Account',
+      purchaseAmountMinor: 4_000_000,
+      purchasedAt: now,
+      status: 'sold',
+      sellingAmountMinor: 5_500_000,
+      soldAt: now,
+      createdAt: now,
+      updatedAt: now,
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'synced',
+      lastSyncedAt: now,
+      serverVersion: 1,
+    };
+
+    // Simulate older v1.0.1 client having cached the same version locally as 'purchased'
+    await testDb.accounts.put({
+      ...remoteResold,
+      tradeType: 'purchased',
+    });
+
+    const { adapter } = createMemoryAdapter({ accounts: [remoteResold] });
+    const res = await runSync('user-heal', adapter, testDb);
+    expect(res.pulledCount).toBe(1);
+    expect((await testDb.accounts.get('resold-healed-1'))?.tradeType).toBe('resold');
+  });
+
+  it('preserves local pending data without silent loss or blocking other records when remote rejects an outdated write', async () => {
+    const resold = await createResoldAccount(
+      {
+        remark: 'Rejected Resold Write',
+        supplierCostMinor: 3_000_000,
+        sellingPriceMinor: 4_000_000,
+      },
+      testDb,
+    );
+    const exp = await createExpense({ remark: 'Valid Expense', amountMinor: 100_000 }, testDb);
+
+    const { adapter, store } = createMemoryAdapter();
+    const rejectingAdapter: RemoteSyncAdapter = {
+      ...adapter,
+      async upsertAccount() {
+        throw new Error('Outdated app version cannot modify reselling records.');
+      },
+    };
+
+    await expect(runSync('user-reject', rejectingAdapter, testDb)).rejects.toThrow(
+      /Outdated app version/i,
+    );
+
+    // Local resold record is preserved intact (no silent data loss) and unaffected expense still synced
+    expect((await testDb.accounts.get(resold.id))?.syncStatus).toBe('pending');
+    expect((await testDb.expenses.get(exp.id))?.syncStatus).toBe('synced');
+    expect(store.expenses).toHaveLength(1);
   });
 });

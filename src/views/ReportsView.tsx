@@ -112,9 +112,19 @@ export function ReportsView() {
 
         <dl className="mt-4 space-y-3 text-sm">
           <div className="flex items-center justify-between gap-3">
-            <dt className="min-w-0 text-slate-600 dark:text-slate-300">CODM Account Investments</dt>
+            <dt className="min-w-0 text-slate-600 dark:text-slate-300">
+              CODM Account Investments (Purchased)
+            </dt>
             <dd className="tabular-nums shrink-0 text-right font-semibold text-slate-900 dark:text-slate-100">
               {formatCurrency(summary.accountInvestmentMinor)}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <dt className="min-w-0 text-slate-600 dark:text-slate-300">
+              Reselling Supplier Payments
+            </dt>
+            <dd className="tabular-nums shrink-0 text-right font-semibold text-slate-700 dark:text-slate-300">
+              {formatCurrency(summary.resoldSupplierCostMinor)} ({summary.resoldCount})
             </dd>
           </div>
           <div className="flex items-center justify-between gap-3">
@@ -124,7 +134,37 @@ export function ReportsView() {
             </dd>
           </div>
           <div className="flex items-center justify-between gap-3">
-            <dt className="min-w-0 text-slate-600 dark:text-slate-300">Realized CODM Profit / Loss</dt>
+            <dt className="min-w-0 text-slate-600 dark:text-slate-300">
+              Purchased Account Profit / Loss
+            </dt>
+            <dd
+              className={`tabular-nums shrink-0 text-right font-semibold ${
+                summary.purchasedCodmProfitMinor >= 0
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {formatCurrency(summary.purchasedCodmProfitMinor, { showSign: true })}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <dt className="min-w-0 text-slate-600 dark:text-slate-300">
+              Reselling Profit / Loss
+            </dt>
+            <dd
+              className={`tabular-nums shrink-0 text-right font-semibold ${
+                summary.resoldCodmProfitMinor >= 0
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {formatCurrency(summary.resoldCodmProfitMinor, { showSign: true })}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <dt className="min-w-0 text-slate-600 dark:text-slate-300">
+              Combined CODM Profit / Loss
+            </dt>
             <dd
               className={`tabular-nums shrink-0 text-right font-semibold ${
                 summary.codmProfitMinor >= 0

@@ -5,11 +5,13 @@ import {
   createAccount,
   createExpense,
   createOtherIncome,
+  createResoldAccount,
   markAccountSold,
   updateAccount,
   updateExpense,
   updateOtherIncome,
 } from '../../db/database';
+import { isResoldAccount } from '../../lib/calculations';
 import { formatCurrency, minorToInputValue, parseCurrencyInput } from '../../lib/currency';
 import { fromLocalDateTimeInputValue, toLocalDateTimeInputValue } from '../../lib/dates';
 import { KeyboardAwareModal } from './KeyboardAwareModal';
@@ -47,7 +49,12 @@ export function QuickForms() {
 
     const nowStr = toLocalDateTimeInputValue(new Date());
 
-    if (modal.type === 'buy_account' || modal.type === 'add_expense' || modal.type === 'add_income') {
+    if (
+      modal.type === 'buy_account' ||
+      modal.type === 'resell_account' ||
+      modal.type === 'add_expense' ||
+      modal.type === 'add_income'
+    ) {
       setRemark('');
       setAmount('');
       setSellingAmount('');
@@ -88,6 +95,10 @@ export function QuickForms() {
     return null;
   }
 
+  const editingResold =
+    modal.type === 'edit_account' && isResoldAccount(modal.account);
+  const isResellFlow = modal.type === 'resell_account' || editingResold;
+
   const markDirty = () => setHasUnsavedChanges(true);
 
   const handleClose = () => {
@@ -119,6 +130,25 @@ export function QuickForms() {
           purchaseAmountMinor: parsed.valueMinor,
           purchasedAt,
         });
+      } else if (modal.type === 'resell_account') {
+        if (!remark.trim()) throw new Error('Remark is required.');
+        const parsedSupplier = parseCurrencyInput(amount);
+        if (!parsedSupplier.ok) throw new Error(parsedSupplier.error);
+        const parsedSell = parseCurrencyInput(sellingAmount);
+        if (!parsedSell.ok) throw new Error(parsedSell.error);
+
+        let occurredAt: string | undefined;
+        if (showDateOverride) {
+          const iso = fromLocalDateTimeInputValue(dateInput);
+          if (!iso) throw new Error('Enter a valid date and time.');
+          occurredAt = iso;
+        }
+        await createResoldAccount({
+          remark,
+          supplierCostMinor: parsedSupplier.valueMinor,
+          sellingPriceMinor: parsedSell.valueMinor,
+          occurredAt,
+        });
       } else if (modal.type === 'sell_account') {
         const parsed = parseCurrencyInput(sellingAmount);
         if (!parsed.ok) throw new Error(parsed.error);
@@ -139,16 +169,24 @@ export function QuickForms() {
         const parsedPurchase = parseCurrencyInput(amount);
         if (!parsedPurchase.ok) throw new Error(parsedPurchase.error);
         const purchasedIso = fromLocalDateTimeInputValue(dateInput);
-        if (!purchasedIso) throw new Error('Enter a valid purchase date and time.');
+        if (!purchasedIso) {
+          throw new Error(
+            editingResold ? 'Enter a valid date and time.' : 'Enter a valid purchase date and time.',
+          );
+        }
 
         let sellingMinor: number | null = null;
         let soldIso: string | null = null;
-        if (modal.account.status === 'sold') {
+        if (editingResold || modal.account.status === 'sold') {
           const parsedSell = parseCurrencyInput(sellingAmount);
           if (!parsedSell.ok) throw new Error(parsedSell.error);
           sellingMinor = parsedSell.valueMinor;
-          soldIso = fromLocalDateTimeInputValue(soldDateInput);
-          if (!soldIso) throw new Error('Enter a valid selling date and time.');
+          if (editingResold) {
+            soldIso = purchasedIso;
+          } else {
+            soldIso = fromLocalDateTimeInputValue(soldDateInput);
+            if (!soldIso) throw new Error('Enter a valid selling date and time.');
+          }
         }
 
         await updateAccount({
@@ -225,20 +263,29 @@ export function QuickForms() {
 
   const titleMap: Record<Exclude<typeof modal.type, 'settings'>, string> = {
     buy_account: 'Buy CODM Account',
+    resell_account: 'Resell CODM Account',
     sell_account: 'Mark Account as Sold',
-    edit_account: 'Edit CODM Account',
+    edit_account: editingResold ? 'Edit Resold Account' : 'Edit CODM Account',
     add_expense: 'Add Expense',
     edit_expense: 'Edit Expense',
     add_income: 'Add Other Income',
     edit_income: 'Edit Other Income',
   };
 
-  const liveSellParsed =
-    modal.type === 'sell_account' ? parseCurrencyInput(sellingAmount) : null;
-  const liveProfitMinor =
-    modal.type === 'sell_account' && liveSellParsed?.ok
-      ? liveSellParsed.valueMinor - modal.account.purchaseAmountMinor
+  const parsedCost = isResellFlow ? parseCurrencyInput(amount) : null;
+  const parsedSell =
+    modal.type === 'sell_account' ||
+    isResellFlow ||
+    (modal.type === 'edit_account' && modal.account.status === 'sold')
+      ? parseCurrencyInput(sellingAmount)
       : null;
+
+  let liveProfitMinor: number | null = null;
+  if (modal.type === 'sell_account' && parsedSell?.ok) {
+    liveProfitMinor = parsedSell.valueMinor - modal.account.purchaseAmountMinor;
+  } else if (isResellFlow && parsedCost?.ok && parsedSell?.ok) {
+    liveProfitMinor = parsedSell.valueMinor - parsedCost.valueMinor;
+  }
 
   return (
     <KeyboardAwareModal
@@ -315,9 +362,11 @@ export function QuickForms() {
               placeholder={
                 modal.type === 'buy_account' || modal.type === 'edit_account'
                   ? 'e.g. Mythic Ghost Lv150'
-                  : modal.type === 'add_expense' || modal.type === 'edit_expense'
-                    ? 'e.g. Fuel, Food, Gym fees'
-                    : 'e.g. Freelance, Bonus, Refund'
+                  : modal.type === 'resell_account'
+                    ? 'e.g. Mythic BP Account Resale'
+                    : modal.type === 'add_expense' || modal.type === 'edit_expense'
+                      ? 'e.g. Fuel, Food, Gym fees'
+                      : 'e.g. Freelance, Bonus, Refund'
               }
               value={remark}
               onChange={(e) => {
@@ -363,9 +412,11 @@ export function QuickForms() {
               htmlFor="field-amount"
               className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300"
             >
-              {modal.type === 'buy_account' || modal.type === 'edit_account'
-                ? 'Purchase Amount (LKR)'
-                : 'Amount (LKR)'}
+              {isResellFlow
+                ? 'Supplier Cost (LKR)'
+                : modal.type === 'buy_account' || modal.type === 'edit_account'
+                  ? 'Purchase Amount (LKR)'
+                  : 'Amount (LKR)'}
             </label>
             <input
               id="field-amount"
@@ -384,13 +435,14 @@ export function QuickForms() {
         )}
 
         {(modal.type === 'sell_account' ||
+          isResellFlow ||
           (modal.type === 'edit_account' && modal.account.status === 'sold')) && (
           <div>
             <label
               htmlFor="field-selling-amount"
               className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300"
             >
-              Selling Amount (LKR)
+              {isResellFlow ? 'Selling Price (LKR)' : 'Selling Amount (LKR)'}
             </label>
             <input
               id="field-selling-amount"
@@ -408,19 +460,26 @@ export function QuickForms() {
             />
 
             {liveProfitMinor !== null && (
-              <div className="mt-2 flex items-center justify-between gap-2 rounded-xl bg-slate-100 px-3 py-2 text-xs dark:bg-slate-800/70">
-                <span className="text-slate-600 dark:text-slate-300">
-                  Estimated Profit / Loss
-                </span>
-                <span
-                  className={`tabular-nums font-semibold ${
-                    liveProfitMinor >= 0
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : 'text-rose-600 dark:text-rose-400'
-                  }`}
-                >
-                  {formatCurrency(liveProfitMinor, { showSign: true })}
-                </span>
+              <div className="mt-2 space-y-1 rounded-xl bg-slate-100 px-3 py-2 text-xs dark:bg-slate-800/70">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-600 dark:text-slate-300">
+                    {isResellFlow ? 'Profit / Loss' : 'Estimated Profit / Loss'}
+                  </span>
+                  <span
+                    className={`tabular-nums font-semibold ${
+                      liveProfitMinor >= 0
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-rose-600 dark:text-rose-400'
+                    }`}
+                  >
+                    {formatCurrency(liveProfitMinor, { showSign: true })}
+                  </span>
+                </div>
+                {isResellFlow && (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Personal investment: LKR 0
+                  </p>
+                )}
               </div>
             )}
           </div>
@@ -428,6 +487,7 @@ export function QuickForms() {
 
         {!showDateOverride &&
           (modal.type === 'buy_account' ||
+            modal.type === 'resell_account' ||
             modal.type === 'sell_account' ||
             modal.type === 'add_expense' ||
             modal.type === 'add_income') && (
@@ -449,9 +509,11 @@ export function QuickForms() {
                   htmlFor="field-date"
                   className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
                 >
-                  {modal.type === 'buy_account' || modal.type === 'edit_account'
-                    ? 'Purchase Date & Time'
-                    : 'Date & Time'}
+                  {isResellFlow
+                    ? 'Transaction Date & Time'
+                    : modal.type === 'buy_account' || modal.type === 'edit_account'
+                      ? 'Purchase Date & Time'
+                      : 'Date & Time'}
                 </label>
                 <input
                   id="field-date"
@@ -467,7 +529,9 @@ export function QuickForms() {
             )}
 
             {(modal.type === 'sell_account' ||
-              (modal.type === 'edit_account' && modal.account.status === 'sold')) && (
+              (modal.type === 'edit_account' &&
+                !editingResold &&
+                modal.account.status === 'sold')) && (
               <div>
                 <label
                   htmlFor="field-sold-date"

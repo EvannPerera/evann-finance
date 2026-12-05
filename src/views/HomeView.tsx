@@ -5,6 +5,7 @@ import {
   Gamepad2,
   Package,
   Plus,
+  Repeat,
   TrendingDown,
   TrendingUp,
   Wallet,
@@ -74,7 +75,11 @@ export function HomeView() {
   );
 
   const handleOpenTransaction = (kind: string, sourceId: string) => {
-    if (kind === 'account_purchase' || kind === 'account_sale') {
+    if (
+      kind === 'account_purchase' ||
+      kind === 'account_sale' ||
+      kind === 'account_resale'
+    ) {
       const account = accountById.get(sourceId);
       if (account) setModal({ type: 'edit_account', account });
     } else if (kind === 'expense') {
@@ -150,8 +155,8 @@ export function HomeView() {
         </div>
       </section>
 
-      {/* Four Prominent Quick Actions */}
-      <section aria-label="Quick actions" className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+      {/* Quick Actions (including Resell Account) */}
+      <section aria-label="Quick actions" className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
         <button
           type="button"
           onClick={() => setModal({ type: 'buy_account' })}
@@ -162,6 +167,19 @@ export function HomeView() {
           </div>
           <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
             Buy Account
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setModal({ type: 'resell_account' })}
+          className="flex min-h-[68px] flex-col items-start justify-between rounded-2xl border border-slate-200 bg-white p-3.5 text-left shadow-xs transition hover:border-indigo-500/40 active:scale-[0.98] dark:border-slate-800 dark:bg-[#111827]"
+        >
+          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-500">
+            <Repeat className="h-4 w-4" />
+          </div>
+          <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+            Resell Account
           </span>
         </button>
 
@@ -194,19 +212,24 @@ export function HomeView() {
         <button
           type="button"
           onClick={openUnsoldAccounts}
-          className="flex min-h-[68px] flex-col items-start justify-between rounded-2xl border border-slate-200 bg-white p-3.5 text-left shadow-xs transition hover:border-amber-500/40 active:scale-[0.98] dark:border-slate-800 dark:bg-[#111827]"
+          className="col-span-2 flex min-h-[60px] items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-3.5 text-left shadow-xs transition hover:border-amber-500/40 active:scale-[0.98] sm:col-span-1 sm:min-h-[68px] sm:flex-col sm:items-start dark:border-slate-800 dark:bg-[#111827]"
         >
-          <div className="flex w-full items-center justify-between">
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-amber-500/15 text-amber-500">
+          <div className="flex items-center gap-2.5 sm:w-full sm:justify-between">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-500/15 text-amber-500">
               <Package className="h-4 w-4" />
             </div>
-            <span className="tabular-nums rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-600 dark:text-amber-400">
+            <span className="text-xs font-semibold text-slate-900 sm:hidden dark:text-slate-100">
+              Unsold Accounts
+            </span>
+          </div>
+          <div className="flex items-center gap-2 sm:mt-2 sm:w-full sm:justify-between">
+            <span className="hidden text-xs font-semibold text-slate-900 sm:inline dark:text-slate-100">
+              Unsold
+            </span>
+            <span className="tabular-nums rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-600 dark:text-amber-400">
               {summary.unsoldInventoryCount}
             </span>
           </div>
-          <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
-            Unsold Accounts
-          </span>
         </button>
       </section>
 
@@ -228,7 +251,7 @@ export function HomeView() {
             {formatCurrency(summary.salesRevenueMinor)}
           </p>
           <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-            {summary.soldCount} sold this month
+            {summary.soldCount} sold / resold
           </p>
         </div>
 
@@ -244,7 +267,7 @@ export function HomeView() {
             {formatCurrency(summary.codmProfitMinor, { showSign: true })}
           </p>
           <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-            On accounts sold this month
+            Combined CODM profit
           </p>
         </div>
 
@@ -279,6 +302,65 @@ export function HomeView() {
         </div>
       </section>
 
+      {/* Compact Monthly CODM Profit Breakdown */}
+      <section
+        aria-label="CODM profit breakdown"
+        className="rounded-3xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]"
+      >
+        <div className="mb-2.5 flex items-center justify-between gap-2">
+          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            CODM Profit Breakdown
+          </h2>
+          <span className="tabular-nums rounded-full bg-indigo-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">
+            {summary.resoldCount} resold
+          </span>
+        </div>
+        <div className="grid grid-cols-3 gap-2 text-xs">
+          <div className="min-w-0 rounded-2xl bg-slate-50 p-2.5 dark:bg-slate-900/60">
+            <span className="block truncate text-[11px] text-slate-500 dark:text-slate-400">
+              Purchased P/L
+            </span>
+            <span
+              className={`tabular-nums mt-0.5 block break-words font-semibold ${
+                summary.purchasedCodmProfitMinor >= 0
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {formatCurrency(summary.purchasedCodmProfitMinor, { showSign: true })}
+            </span>
+          </div>
+          <div className="min-w-0 rounded-2xl bg-slate-50 p-2.5 dark:bg-slate-900/60">
+            <span className="block truncate text-[11px] text-slate-500 dark:text-slate-400">
+              Reselling P/L
+            </span>
+            <span
+              className={`tabular-nums mt-0.5 block break-words font-semibold ${
+                summary.resoldCodmProfitMinor >= 0
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {formatCurrency(summary.resoldCodmProfitMinor, { showSign: true })}
+            </span>
+          </div>
+          <div className="min-w-0 rounded-2xl bg-slate-50 p-2.5 dark:bg-slate-900/60">
+            <span className="block truncate text-[11px] text-slate-500 dark:text-slate-400">
+              Combined P/L
+            </span>
+            <span
+              className={`tabular-nums mt-0.5 block break-words font-bold ${
+                summary.codmProfitMinor >= 0
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {formatCurrency(summary.codmProfitMinor, { showSign: true })}
+            </span>
+          </div>
+        </div>
+      </section>
+
       {/* Recent Transactions */}
       <section className="rounded-3xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
         <div className="mb-3 flex items-center justify-between">
@@ -303,13 +385,24 @@ export function HomeView() {
               No records yet
             </p>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Use the quick actions above to log your first account purchase, expense, or income.
+              Use the quick actions above to log your first account purchase, resale, expense, or income.
             </p>
           </div>
         ) : (
           <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
             {recentTransactions.map((tx) => {
               const isInflow = tx.signedCashFlowMinor >= 0;
+              const kindLabel =
+                tx.kind === 'account_purchase'
+                  ? 'Account Purchase'
+                  : tx.kind === 'account_sale'
+                    ? 'Account Sale'
+                    : tx.kind === 'account_resale'
+                      ? 'Resold Account'
+                      : tx.kind === 'expense'
+                        ? 'Expense'
+                        : 'Other Income';
+
               return (
                 <button
                   key={tx.id}
@@ -320,12 +413,16 @@ export function HomeView() {
                   <div className="flex min-w-0 flex-1 items-center gap-3">
                     <div
                       className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
-                        isInflow
-                          ? 'bg-emerald-500/15 text-emerald-500'
-                          : 'bg-rose-500/15 text-rose-500'
+                        tx.kind === 'account_resale'
+                          ? 'bg-indigo-500/15 text-indigo-500'
+                          : isInflow
+                            ? 'bg-emerald-500/15 text-emerald-500'
+                            : 'bg-rose-500/15 text-rose-500'
                       }`}
                     >
-                      {isInflow ? (
+                      {tx.kind === 'account_resale' ? (
+                        <Repeat className="h-4 w-4" />
+                      ) : isInflow ? (
                         <ArrowDownLeft className="h-4 w-4" />
                       ) : (
                         <ArrowUpRight className="h-4 w-4" />
@@ -336,14 +433,7 @@ export function HomeView() {
                         {tx.remark}
                       </p>
                       <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
-                        {tx.kind === 'account_purchase'
-                          ? 'Account Purchase'
-                          : tx.kind === 'account_sale'
-                            ? 'Account Sale'
-                            : tx.kind === 'expense'
-                              ? 'Expense'
-                              : 'Other Income'}{' '}
-                        · {formatLocalDateTime(tx.occurredAt)}
+                        {kindLabel} · {formatLocalDateTime(tx.occurredAt)}
                       </p>
                     </div>
                   </div>
@@ -357,16 +447,22 @@ export function HomeView() {
                     >
                       {formatCurrency(tx.signedCashFlowMinor, { showSign: true })}
                     </p>
-                    {tx.profitMinor !== undefined && (
-                      <p
-                        className={`tabular-nums text-[11px] font-medium ${
-                          tx.profitMinor >= 0
-                            ? 'text-emerald-600/80 dark:text-emerald-400/80'
-                            : 'text-rose-600/80 dark:text-rose-400/80'
-                        }`}
-                      >
-                        P/L {formatCurrency(tx.profitMinor, { showSign: true })}
+                    {tx.kind === 'account_resale' && tx.supplierCostMinor !== undefined ? (
+                      <p className="tabular-nums text-[11px] text-slate-500 dark:text-slate-400">
+                        Sale {formatCurrency(tx.amountMinor)}
                       </p>
+                    ) : (
+                      tx.profitMinor !== undefined && (
+                        <p
+                          className={`tabular-nums text-[11px] font-medium ${
+                            tx.profitMinor >= 0
+                              ? 'text-emerald-600/80 dark:text-emerald-400/80'
+                              : 'text-rose-600/80 dark:text-rose-400/80'
+                          }`}
+                        >
+                          P/L {formatCurrency(tx.profitMinor, { showSign: true })}
+                        </p>
+                      )
                     )}
                   </div>
                 </button>

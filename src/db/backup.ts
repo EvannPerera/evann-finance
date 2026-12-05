@@ -1,4 +1,5 @@
 import type {
+  AccountTradeType,
   BackupPayload,
   CodmAccount,
   Expense,
@@ -36,6 +37,18 @@ function validateAccountRecord(raw: unknown, index: number): CodmAccount {
     throw new Error(`Account ${index} has invalid status.`);
   }
 
+  let tradeType: AccountTradeType = 'purchased';
+  if (r.tradeType !== undefined) {
+    if (r.tradeType !== 'purchased' && r.tradeType !== 'resold') {
+      throw new Error(`Account ${index} has invalid tradeType.`);
+    }
+    tradeType = r.tradeType;
+  }
+
+  if (tradeType === 'resold' && r.status !== 'sold') {
+    throw new Error(`Resold account ${index} must have sold status.`);
+  }
+
   let sellingAmountMinor: number | null = null;
   let soldAt: string | null = null;
 
@@ -53,6 +66,7 @@ function validateAccountRecord(raw: unknown, index: number): CodmAccount {
   const now = new Date().toISOString();
   return {
     id: r.id.trim(),
+    tradeType,
     remark: r.remark.trim(),
     purchaseAmountMinor: r.purchaseAmountMinor,
     purchasedAt: new Date(r.purchasedAt).toISOString(),
@@ -117,6 +131,7 @@ function deduplicateById<T extends { id: string }>(items: T[]): T[] {
 
 /**
  * Validates and normalizes an imported JSON backup object.
+ * Supports both schemaVersion 1 (legacy purchased-only backups) and schemaVersion 2 (with tradeType).
  */
 export function validateBackupPayload(raw: unknown): BackupPayload {
   if (!raw || typeof raw !== 'object') {
@@ -126,7 +141,7 @@ export function validateBackupPayload(raw: unknown): BackupPayload {
   if (obj.app !== 'EvannFinance') {
     throw new Error('Unrecognized backup file format (expected EvannFinance).');
   }
-  if (obj.schemaVersion !== 1) {
+  if (obj.schemaVersion !== 1 && obj.schemaVersion !== 2) {
     throw new Error(`Unsupported backup schema version: ${String(obj.schemaVersion)}.`);
   }
   if (!Array.isArray(obj.accounts) || !Array.isArray(obj.expenses) || !Array.isArray(obj.otherIncomes)) {
@@ -145,7 +160,7 @@ export function validateBackupPayload(raw: unknown): BackupPayload {
 
   return {
     app: 'EvannFinance',
-    schemaVersion: 1,
+    schemaVersion: obj.schemaVersion,
     exportedAt: isValidIso(obj.exportedAt)
       ? new Date(obj.exportedAt).toISOString()
       : new Date().toISOString(),
@@ -157,7 +172,7 @@ export function validateBackupPayload(raw: unknown): BackupPayload {
 }
 
 /**
- * Exports all active (non-deleted) records into a portable JSON backup payload.
+ * Exports all active (non-deleted) records into a portable JSON backup payload (schemaVersion 2).
  */
 export async function exportBackupPayload(
   database: EvannFinanceDB = getActiveDatabase(),
@@ -170,10 +185,12 @@ export async function exportBackupPayload(
 
   return {
     app: 'EvannFinance',
-    schemaVersion: 1,
+    schemaVersion: 2,
     exportedAt: new Date().toISOString(),
     currency: 'LKR',
-    accounts: accounts.filter((a) => !a.deletedAt),
+    accounts: accounts
+      .filter((a) => !a.deletedAt)
+      .map((a) => ({ ...a, tradeType: a.tradeType ?? 'purchased' })),
     expenses: expenses.filter((e) => !e.deletedAt),
     otherIncomes: otherIncomes.filter((i) => !i.deletedAt),
   };
@@ -181,8 +198,6 @@ export async function exportBackupPayload(
 
 /**
  * Atomically replaces local records with the validated backup payload.
- * Preserves existing synced records as soft-deleted tombstones if needed? No —
- * explicit restore replaces local dataset cleanly after user confirmation.
  */
 export async function importBackupPayload(
   rawJson: string | unknown,

@@ -23,6 +23,26 @@ export class EvannFinanceDB extends Dexie {
       syncConflicts: 'id, entityType, entityId, detectedAt',
       settings: 'key',
     });
+
+    this.version(2)
+      .stores({
+        accounts:
+          'id, tradeType, status, purchasedAt, soldAt, updatedAt, deletedAt, syncStatus',
+        expenses: 'id, occurredAt, updatedAt, deletedAt, syncStatus',
+        otherIncomes: 'id, occurredAt, updatedAt, deletedAt, syncStatus',
+        syncConflicts: 'id, entityType, entityId, detectedAt',
+        settings: 'key',
+      })
+      .upgrade(async (tx) => {
+        await tx
+          .table('accounts')
+          .toCollection()
+          .modify((acc: Record<string, unknown>) => {
+            if (acc.tradeType !== 'purchased' && acc.tradeType !== 'resold') {
+              acc.tradeType = 'purchased';
+            }
+          });
+      });
   }
 }
 
@@ -126,12 +146,51 @@ export async function createAccount(
   const now = new Date().toISOString();
   const record: CodmAccount = {
     id: generateRecordId(),
+    tradeType: 'purchased',
     remark: assertNonEmptyRemark(input.remark),
     purchaseAmountMinor: assertPositiveMinor(input.purchaseAmountMinor, 'Purchase amount'),
     purchasedAt: input.purchasedAt ? assertIsoDate(input.purchasedAt, 'Purchase date') : now,
     status: 'unsold',
     sellingAmountMinor: null,
     soldAt: null,
+    createdAt: now,
+    updatedAt: now,
+    deletedAt: null,
+    version: 1,
+    syncStatus: 'pending',
+    lastSyncedAt: null,
+    serverVersion: null,
+  };
+
+  await database.accounts.add(record);
+  return record;
+}
+
+export interface CreateResoldAccountInput {
+  remark: string;
+  supplierCostMinor: number;
+  sellingPriceMinor: number;
+  occurredAt?: string;
+}
+
+/**
+ * Records a completed CODM account reselling transaction (zero upfront personal capital).
+ */
+export async function createResoldAccount(
+  input: CreateResoldAccountInput,
+  database: EvannFinanceDB = getActiveDatabase(),
+): Promise<CodmAccount> {
+  const now = new Date().toISOString();
+  const eventIso = input.occurredAt ? assertIsoDate(input.occurredAt, 'Date') : now;
+  const record: CodmAccount = {
+    id: generateRecordId(),
+    tradeType: 'resold',
+    remark: assertNonEmptyRemark(input.remark),
+    purchaseAmountMinor: assertPositiveMinor(input.supplierCostMinor, 'Supplier cost'),
+    purchasedAt: eventIso,
+    status: 'sold',
+    sellingAmountMinor: assertPositiveMinor(input.sellingPriceMinor, 'Selling price'),
+    soldAt: eventIso,
     createdAt: now,
     updatedAt: now,
     deletedAt: null,
@@ -159,6 +218,9 @@ export async function markAccountSold(
   if (!existing || existing.deletedAt) {
     throw new Error('Account record not found.');
   }
+  if ((existing.tradeType ?? 'purchased') === 'resold') {
+    throw new Error('Reselling records are already completed.');
+  }
   if (existing.status === 'sold') {
     throw new Error('Account is already marked as sold.');
   }
@@ -166,6 +228,7 @@ export async function markAccountSold(
   const now = new Date().toISOString();
   const updated: CodmAccount = {
     ...existing,
+    tradeType: 'purchased',
     status: 'sold',
     sellingAmountMinor: assertPositiveMinor(input.sellingAmountMinor, 'Selling amount'),
     soldAt: input.soldAt ? assertIsoDate(input.soldAt, 'Selling date') : now,
@@ -186,6 +249,9 @@ export async function undoAccountSale(
   if (!existing || existing.deletedAt) {
     throw new Error('Account record not found.');
   }
+  if ((existing.tradeType ?? 'purchased') === 'resold') {
+    throw new Error('Cannot undo sale on a reselling record.');
+  }
   if (existing.status !== 'sold') {
     throw new Error('Account is not currently sold.');
   }
@@ -193,6 +259,7 @@ export async function undoAccountSale(
   const now = new Date().toISOString();
   const updated: CodmAccount = {
     ...existing,
+    tradeType: 'purchased',
     status: 'unsold',
     sellingAmountMinor: null,
     soldAt: null,
@@ -224,22 +291,35 @@ export async function updateAccount(
   }
 
   const now = new Date().toISOString();
-  const isSold = existing.status === 'sold';
+  const tradeType = existing.tradeType ?? 'purchased';
+  const isResold = tradeType === 'resold';
+  const isSold = isResold || existing.status === 'sold';
+  const purchasedIso = assertIsoDate(
+    input.purchasedAt,
+    isResold ? 'Transaction date' : 'Purchase date',
+  );
 
   const updated: CodmAccount = {
     ...existing,
+    tradeType,
     remark: assertNonEmptyRemark(input.remark),
-    purchaseAmountMinor: assertPositiveMinor(input.purchaseAmountMinor, 'Purchase amount'),
-    purchasedAt: assertIsoDate(input.purchasedAt, 'Purchase date'),
+    purchaseAmountMinor: assertPositiveMinor(
+      input.purchaseAmountMinor,
+      isResold ? 'Supplier cost' : 'Purchase amount',
+    ),
+    purchasedAt: purchasedIso,
+    status: isSold ? 'sold' : 'unsold',
     sellingAmountMinor: isSold
       ? assertPositiveMinor(
           input.sellingAmountMinor ?? existing.sellingAmountMinor ?? 0,
-          'Selling amount',
+          isResold ? 'Selling price' : 'Selling amount',
         )
       : null,
-    soldAt: isSold
-      ? assertIsoDate(input.soldAt ?? existing.soldAt ?? now, 'Selling date')
-      : null,
+    soldAt: isResold
+      ? purchasedIso
+      : isSold
+        ? assertIsoDate(input.soldAt ?? existing.soldAt ?? now, 'Selling date')
+        : null,
     updatedAt: now,
     version: existing.version + 1,
     syncStatus: 'pending',
@@ -259,6 +339,7 @@ export async function deleteAccount(
   const now = new Date().toISOString();
   await database.accounts.put({
     ...existing,
+    tradeType: existing.tradeType ?? 'purchased',
     deletedAt: now,
     updatedAt: now,
     version: existing.version + 1,

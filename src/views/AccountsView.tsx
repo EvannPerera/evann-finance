@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Edit3,
   Plus,
+  Repeat,
   RotateCcw,
   Search,
   Trash2,
@@ -11,7 +12,7 @@ import {
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useFinance, type AccountsFilter } from '../context/FinanceContext';
 import { deleteAccount, undoAccountSale } from '../db/database';
-import { getAccountProfitMinor } from '../lib/calculations';
+import { getAccountProfitMinor, isResoldAccount } from '../lib/calculations';
 import { formatCurrency } from '../lib/currency';
 import { formatLocalDateTime } from '../lib/dates';
 import type { CodmAccount } from '../types/finance';
@@ -25,22 +26,32 @@ export function AccountsView() {
   const counts = useMemo(() => {
     let unsold = 0;
     let sold = 0;
+    let resold = 0;
     let unsoldCapitalMinor = 0;
     for (const acc of accounts) {
-      if (acc.status === 'unsold') {
+      if (isResoldAccount(acc)) {
+        resold += 1;
+      } else if (acc.status === 'unsold') {
         unsold += 1;
         unsoldCapitalMinor += acc.purchaseAmountMinor;
       } else {
         sold += 1;
       }
     }
-    return { all: accounts.length, unsold, sold, unsoldCapitalMinor };
+    return { all: accounts.length, unsold, sold, resold, unsoldCapitalMinor };
   }, [accounts]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return accounts.filter((acc) => {
-      if (accountsFilter !== 'all' && acc.status !== accountsFilter) {
+      const resold = isResoldAccount(acc);
+      if (accountsFilter === 'unsold' && (resold || acc.status !== 'unsold')) {
+        return false;
+      }
+      if (accountsFilter === 'sold' && (resold || acc.status !== 'sold')) {
+        return false;
+      }
+      if (accountsFilter === 'resold' && !resold) {
         return false;
       }
       if (q && !acc.remark.toLowerCase().includes(q)) {
@@ -54,11 +65,12 @@ export function AccountsView() {
     { id: 'all', label: 'All', count: counts.all },
     { id: 'unsold', label: 'Unsold', count: counts.unsold },
     { id: 'sold', label: 'Sold', count: counts.sold },
+    { id: 'resold', label: 'Resold', count: counts.resold },
   ];
 
   return (
     <div className="animate-fade-in space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0">
           <h2 className="text-lg font-bold text-slate-900 dark:text-slate-50">
             CODM Accounts
@@ -67,18 +79,28 @@ export function AccountsView() {
             Unsold capital: {formatCurrency(counts.unsoldCapitalMinor)}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => setModal({ type: 'buy_account' })}
-          className="inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-2xl bg-emerald-600 px-4 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-500 active:scale-95"
-        >
-          <Plus className="h-4 w-4" />
-          <span>Buy Account</span>
-        </button>
+        <div className="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setModal({ type: 'resell_account' })}
+            className="inline-flex min-h-[42px] items-center gap-1.5 rounded-2xl bg-indigo-600 px-3 text-xs font-semibold text-white shadow-sm transition hover:bg-indigo-500 active:scale-95"
+          >
+            <Repeat className="h-3.5 w-3.5" />
+            <span>Resell</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setModal({ type: 'buy_account' })}
+            className="inline-flex min-h-[42px] items-center gap-1.5 rounded-2xl bg-emerald-600 px-3.5 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-500 active:scale-95"
+          >
+            <Plus className="h-4 w-4" />
+            <span>Buy Account</span>
+          </button>
+        </div>
       </div>
 
       {/* Filter Pills */}
-      <div className="grid grid-cols-3 gap-1.5 rounded-2xl border border-slate-200 bg-white p-1 dark:border-slate-800 dark:bg-[#111827]">
+      <div className="grid grid-cols-4 gap-1 rounded-2xl border border-slate-200 bg-white p-1 dark:border-slate-800 dark:bg-[#111827]">
         {tabs.map((tab) => {
           const active = accountsFilter === tab.id;
           return (
@@ -86,7 +108,7 @@ export function AccountsView() {
               key={tab.id}
               type="button"
               onClick={() => setAccountsFilter(tab.id)}
-              className={`min-h-[40px] rounded-xl px-2 text-xs font-semibold transition ${
+              className={`min-h-[40px] min-w-0 truncate rounded-xl px-1 text-[11px] font-semibold transition sm:px-2 sm:text-xs ${
                 active
                   ? 'bg-slate-900 text-white shadow-xs dark:bg-emerald-600 dark:text-white'
                   : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
@@ -130,14 +152,15 @@ export function AccountsView() {
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
             {search
               ? 'Try another search remark or switch filters.'
-              : 'Tap "Buy Account" to record your first CODM account.'}
+              : 'Tap "Buy Account" or "Resell" to record a CODM account transaction.'}
           </p>
         </div>
       ) : (
         <div className="space-y-3">
           {filtered.map((acc) => {
             const profitMinor = getAccountProfitMinor(acc);
-            const isSold = acc.status === 'sold';
+            const resold = isResoldAccount(acc);
+            const isSold = resold || acc.status === 'sold';
 
             return (
               <article
@@ -150,18 +173,24 @@ export function AccountsView() {
                       <h3 className="truncate text-base font-semibold text-slate-900 dark:text-slate-50">
                         {acc.remark}
                       </h3>
-                      <span
-                        className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
-                          isSold
-                            ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                            : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
-                        }`}
-                      >
-                        {isSold ? 'Sold' : 'Unsold'}
-                      </span>
+                      {resold ? (
+                        <span className="rounded-full bg-indigo-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">
+                          Resold
+                        </span>
+                      ) : (
+                        <span
+                          className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                            isSold
+                              ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                              : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                          }`}
+                        >
+                          {isSold ? 'Sold' : 'Unsold'}
+                        </span>
+                      )}
                     </div>
                     <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                      Bought {formatLocalDateTime(acc.purchasedAt)}
+                      {resold ? 'Resold' : 'Bought'} {formatLocalDateTime(acc.purchasedAt)}
                     </p>
                   </div>
 
@@ -188,7 +217,7 @@ export function AccountsView() {
                 <div className="mt-3 grid grid-cols-2 gap-2 rounded-2xl bg-slate-50 p-3 text-xs dark:bg-slate-900/70">
                   <div className="min-w-0">
                     <span className="block text-[11px] text-slate-500 dark:text-slate-400">
-                      Purchase Price
+                      {resold ? 'Supplier Cost' : 'Purchase Price'}
                     </span>
                     <span className="tabular-nums break-words font-semibold text-slate-900 dark:text-slate-100">
                       {formatCurrency(acc.purchaseAmountMinor)}
@@ -221,9 +250,11 @@ export function AccountsView() {
                 {isSold && profitMinor !== null && acc.soldAt && (
                   <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div className="min-w-0">
-                      <span className="text-slate-500 dark:text-slate-400">
-                        Sold {formatLocalDateTime(acc.soldAt)} ·{' '}
-                      </span>
+                      {!resold && (
+                        <span className="text-slate-500 dark:text-slate-400">
+                          Sold {formatLocalDateTime(acc.soldAt)} ·{' '}
+                        </span>
+                      )}
                       <span
                         className={`tabular-nums break-words font-semibold ${
                           profitMinor >= 0
@@ -236,14 +267,16 @@ export function AccountsView() {
                       </span>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => setConfirmUndo(acc)}
-                      className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-xl border border-slate-200 px-2.5 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-                    >
-                      <RotateCcw className="h-3 w-3" />
-                      <span>Undo Sale</span>
-                    </button>
+                    {!resold && (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmUndo(acc)}
+                        className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-xl border border-slate-200 px-2.5 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        <span>Undo Sale</span>
+                      </button>
+                    )}
                   </div>
                 )}
               </article>
