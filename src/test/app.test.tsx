@@ -253,4 +253,70 @@ describe('Évann Finance UI integration', () => {
     expect(await screen.findByText('Loan Principal Repayments')).toBeInTheDocument();
     expect(screen.getByText(/Unused loan LKR 6,000 · Other LKR 4,000/i)).toBeInTheDocument();
   }, 10000);
+
+  it('supports end-to-end Account Trade-In creation, Trade History, Undo Last Trade, Selling, Transactions & Reports', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    // 1. Buy Account A for LKR 100,000
+    await user.click(await screen.findByRole('button', { name: /Buy Account/i }));
+    await user.type(screen.getByLabelText('Remark'), 'Starter Mythic AK47');
+    await user.type(screen.getByLabelText('Purchase Amount (LKR)'), '100000');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    // 2. Open Accounts, start Trade -> Receive Cash LKR 40,000 => New Carrying Cost LKR 60,000
+    await user.click(screen.getByRole('button', { name: 'Accounts' }));
+    expect(await screen.findByText('Starter Mythic AK47')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /^Trade$/i }));
+
+    await user.type(screen.getByLabelText('Incoming Account Title'), 'Incoming Krig Mythic');
+    await user.click(screen.getByRole('radio', { name: 'Receive Cash' }));
+    await user.type(screen.getByLabelText('Cash Received From Buyer (LKR)'), '40000');
+    expect(screen.getByText('LKR 60,000')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Review Trade' }));
+    await user.click(screen.getByRole('button', { name: 'Confirm Trade' }));
+
+    // Verify Trade-In & Traded badges appear
+    expect(await screen.findByText('Trade-In')).toBeInTheDocument();
+    expect(screen.getByText('Incoming Krig Mythic')).toBeInTheDocument();
+    expect(screen.getByText('Traded')).toBeInTheDocument();
+
+    // 3. Open Trade History, perform 2nd hop from modal, then Undo Last Trade cleanly
+    await user.click(screen.getByRole('button', { name: 'View Trade History' }));
+    expect(await screen.findByText('Trade Chain History')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Trade Further' }));
+
+    await user.type(screen.getByLabelText('Incoming Account Title'), 'Temporary Second Swap');
+    await user.click(screen.getByRole('button', { name: 'Review Trade' }));
+    await user.click(screen.getByRole('button', { name: 'Confirm Trade' }));
+    await waitFor(() => {
+      expect(screen.queryByText('Review & Confirm Trade')).not.toBeInTheDocument();
+    });
+    expect(await screen.findByText('Temporary Second Swap')).toBeInTheDocument();
+
+    // Open Trade History on chain & undo latest step
+    const historyButtons = screen.getAllByRole('button', { name: /Trade History/i });
+    await user.click(historyButtons[0]);
+    await user.click(await screen.findByRole('button', { name: 'Undo Last Trade' }));
+    await user.click(await screen.findByRole('button', { name: 'Undo Trade' }));
+
+    await waitFor(() => {
+      expect(screen.queryByText('Temporary Second Swap')).not.toBeInTheDocument();
+    });
+
+    // Sell Incoming Krig Mythic from Trade History footer -> 90,000 vs 60,000 carrying cost = +30,000
+    const sellButtons = screen.getAllByRole('button', { name: 'Mark as Sold' });
+    await user.click(sellButtons[sellButtons.length - 1]);
+    await user.type(screen.getByLabelText('Selling Amount (LKR)'), '90000');
+    expect(screen.getByText('+LKR 30,000')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    // Verify Transactions ledger & Reports reflect Trade + Sale accurately
+    await user.click(screen.getByRole('button', { name: 'Transactions' }));
+    expect(await screen.findByText(/Starter Mythic AK47 → Incoming Krig Mythic/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Reports' }));
+    expect(await screen.findByText(/Account Trades \(1\)/i)).toBeInTheDocument();
+    expect(screen.getAllByText('+LKR 30,000').length).toBeGreaterThanOrEqual(1);
+  }, 15000);
 });

@@ -1,6 +1,7 @@
 import Dexie, { type Table } from 'dexie';
 import type {
   AccountFundingAllocation,
+  AccountTrade,
   AppSetting,
   CodmAccount,
   Expense,
@@ -9,7 +10,9 @@ import type {
   LoanRepayment,
   OtherIncome,
   SyncConflict,
+  TradeCashMode,
 } from '../types/finance';
+import { computeTradeFinancials } from '../lib/calculations';
 
 export class EvannFinanceDB extends Dexie {
   accounts!: Table<CodmAccount, string>;
@@ -18,6 +21,7 @@ export class EvannFinanceDB extends Dexie {
   loans!: Table<Loan, string>;
   loanRepayments!: Table<LoanRepayment, string>;
   accountFundingAllocations!: Table<AccountFundingAllocation, string>;
+  accountTrades!: Table<AccountTrade, string>;
   syncConflicts!: Table<SyncConflict, string>;
   settings!: Table<AppSetting, string>;
 
@@ -115,6 +119,39 @@ export class EvannFinanceDB extends Dexie {
             rep.otherFundsMinor = amount - unused;
           });
       });
+
+    this.version(5)
+      .stores({
+        accounts:
+          'id, tradeType, fundingSource, status, tradeChainId, sourceTradeId, purchasedAt, soldAt, tradedAt, updatedAt, deletedAt, syncStatus',
+        expenses: 'id, occurredAt, updatedAt, deletedAt, syncStatus',
+        otherIncomes: 'id, occurredAt, updatedAt, deletedAt, syncStatus',
+        loans: 'id, borrowedAt, dueDate, updatedAt, deletedAt, syncStatus',
+        loanRepayments: 'id, loanId, repaidAt, updatedAt, deletedAt, syncStatus',
+        accountFundingAllocations:
+          'id, accountId, loanId, tradeId, updatedAt, deletedAt, syncStatus',
+        accountTrades:
+          'id, chainId, operationId, outgoingAccountId, incomingAccountId, tradedAt, updatedAt, deletedAt, syncStatus',
+        syncConflicts: 'id, entityType, entityId, detectedAt',
+        settings: 'key',
+      })
+      .upgrade(async (tx) => {
+        await tx
+          .table('accounts')
+          .toCollection()
+          .modify((acc: Record<string, unknown>) => {
+            if (
+              acc.tradeType !== 'purchased' &&
+              acc.tradeType !== 'resold' &&
+              acc.tradeType !== 'trade_in'
+            ) {
+              acc.tradeType = 'purchased';
+            }
+            if (typeof acc.carryingBorrowedMinor !== 'number') {
+              acc.carryingBorrowedMinor = 0;
+            }
+          });
+      });
   }
 }
 
@@ -158,6 +195,7 @@ export async function clearUserDatabase(userId: string): Promise<void> {
         instance.loans,
         instance.loanRepayments,
         instance.accountFundingAllocations,
+        instance.accountTrades,
         instance.syncConflicts,
         instance.settings,
       ],
@@ -168,6 +206,7 @@ export async function clearUserDatabase(userId: string): Promise<void> {
         await instance.loans.clear();
         await instance.loanRepayments.clear();
         await instance.accountFundingAllocations.clear();
+        await instance.accountTrades.clear();
         await instance.syncConflicts.clear();
         await instance.settings.clear();
       },
@@ -192,6 +231,13 @@ function assertNonEmptyRemark(remark: string): string {
 function assertPositiveMinor(amountMinor: number, label = 'Amount'): number {
   if (!Number.isSafeInteger(amountMinor) || amountMinor <= 0) {
     throw new Error(`${label} must be a positive amount.`);
+  }
+  return amountMinor;
+}
+
+function assertNonNegativeMinor(amountMinor: number, label = 'Amount'): number {
+  if (!Number.isSafeInteger(amountMinor) || amountMinor < 0) {
+    throw new Error(`${label} cannot be negative.`);
   }
   return amountMinor;
 }
@@ -381,6 +427,7 @@ export async function createAccount(
 
       const now = new Date().toISOString();
       const accountId = generateRecordId();
+      const totalAllocated = normalized.reduce((s, a) => s + a.amountMinor, 0);
       const record: CodmAccount = {
         id: accountId,
         tradeType: 'purchased',
@@ -391,6 +438,7 @@ export async function createAccount(
         status: 'unsold',
         sellingAmountMinor: null,
         soldAt: null,
+        carryingBorrowedMinor: totalAllocated,
         createdAt: now,
         updatedAt: now,
         deletedAt: null,
@@ -479,6 +527,9 @@ export async function markAccountSold(
   if ((existing.tradeType ?? 'purchased') === 'resold') {
     throw new Error('Reselling records are already completed.');
   }
+  if (existing.status === 'traded') {
+    throw new Error('Traded accounts cannot be marked as sold.');
+  }
   if (existing.status === 'sold') {
     throw new Error('Account is already marked as sold.');
   }
@@ -486,7 +537,7 @@ export async function markAccountSold(
   const now = new Date().toISOString();
   const updated: CodmAccount = {
     ...existing,
-    tradeType: 'purchased',
+    tradeType: existing.tradeType ?? 'purchased',
     fundingSource: existing.fundingSource ?? 'personal',
     status: 'sold',
     sellingAmountMinor: assertPositiveMinor(input.sellingAmountMinor, 'Selling amount'),
@@ -511,6 +562,9 @@ export async function undoAccountSale(
   if ((existing.tradeType ?? 'purchased') === 'resold') {
     throw new Error('Cannot undo sale on a reselling record.');
   }
+  if (existing.status === 'traded') {
+    throw new Error('Cannot undo sale on a traded account.');
+  }
   if (existing.status !== 'sold') {
     throw new Error('Account is not currently sold.');
   }
@@ -518,7 +572,7 @@ export async function undoAccountSale(
   const now = new Date().toISOString();
   const updated: CodmAccount = {
     ...existing,
-    tradeType: 'purchased',
+    tradeType: existing.tradeType ?? 'purchased',
     fundingSource: existing.fundingSource ?? 'personal',
     status: 'unsold',
     sellingAmountMinor: null,
@@ -539,6 +593,7 @@ export interface UpdateAccountInput {
   purchasedAt: string;
   sellingAmountMinor?: number | null;
   soldAt?: string | null;
+  estimatedValueMinor?: number | null;
   fundingSource?: FundingSource;
   fundingAllocations?: FundingAllocationInput[];
 }
@@ -551,6 +606,7 @@ export async function updateAccount(
     'rw',
     [
       database.accounts,
+      database.accountTrades,
       database.loans,
       database.loanRepayments,
       database.accountFundingAllocations,
@@ -564,15 +620,46 @@ export async function updateAccount(
       const now = new Date().toISOString();
       const tradeType = existing.tradeType ?? 'purchased';
       const isResold = tradeType === 'resold';
+      const isTradeIn = tradeType === 'trade_in';
+      const isTraded = existing.status === 'traded';
       const isSold = isResold || existing.status === 'sold';
+
       const purchasedIso = assertIsoDate(
         input.purchasedAt,
-        isResold ? 'Transaction date' : 'Purchase date',
+        isResold ? 'Transaction date' : isTradeIn ? 'Trade date' : 'Purchase date',
       );
-      const purchaseAmountMinor = assertPositiveMinor(
-        input.purchaseAmountMinor,
-        isResold ? 'Supplier cost' : 'Purchase amount',
-      );
+      const purchaseAmountMinor = isTradeIn
+        ? assertNonNegativeMinor(input.purchaseAmountMinor, 'Carrying cost')
+        : assertPositiveMinor(
+            input.purchaseAmountMinor,
+            isResold ? 'Supplier cost' : 'Purchase amount',
+          );
+
+      if (isTraded) {
+        if (
+          purchaseAmountMinor !== existing.purchaseAmountMinor ||
+          new Date(purchasedIso).getTime() !== new Date(existing.purchasedAt).getTime() ||
+          input.fundingSource !== undefined ||
+          input.fundingAllocations !== undefined
+        ) {
+          throw new Error(
+            'Traded account cost, date, and funding cannot be edited directly. Undo the downstream trade first.',
+          );
+        }
+      }
+
+      if (isTradeIn) {
+        if (
+          purchaseAmountMinor !== existing.purchaseAmountMinor ||
+          new Date(purchasedIso).getTime() !== new Date(existing.purchasedAt).getTime() ||
+          input.fundingSource !== undefined ||
+          input.fundingAllocations !== undefined
+        ) {
+          throw new Error(
+            'Trade-in carrying cost, trade date, and capital exposure cannot be edited directly.',
+          );
+        }
+      }
 
       let nextFundingSource: FundingSource = isResold
         ? 'personal'
@@ -585,7 +672,12 @@ export async function updateAccount(
           .toArray()
       ).filter((a) => !a.deletedAt);
 
-      if (input.fundingSource !== undefined || input.fundingAllocations !== undefined) {
+      let nextCarryingBorrowed = existing.carryingBorrowedMinor ?? 0;
+      if (
+        !isTradeIn &&
+        !isTraded &&
+        (input.fundingSource !== undefined || input.fundingAllocations !== undefined)
+      ) {
         if (isResold) {
           throw new Error('Reselling records cannot use loan funding allocations.');
         }
@@ -598,6 +690,10 @@ export async function updateAccount(
           existing.id,
         );
         nextFundingSource = validated.fundingSource;
+        nextCarryingBorrowed = validated.normalized.reduce(
+          (s, a) => s + a.amountMinor,
+          0,
+        );
 
         const existingByLoan = new Map(existingAllocs.map((a) => [a.loanId, a]));
         const nextByLoan = new Map(validated.normalized.map((a) => [a.loanId, a.amountMinor]));
@@ -644,7 +740,7 @@ export async function updateAccount(
             });
           }
         }
-      } else if (!isResold) {
+      } else if (!isResold && !isTradeIn && !isTraded) {
         const currentAllocated = existingAllocs.reduce((sum, a) => sum + a.amountMinor, 0);
         if (purchaseAmountMinor < currentAllocated) {
           throw new Error(
@@ -662,6 +758,13 @@ export async function updateAccount(
         }
       }
 
+      const estimatedValueMinor =
+        input.estimatedValueMinor === undefined
+          ? existing.estimatedValueMinor
+          : input.estimatedValueMinor === null
+            ? null
+            : assertNonNegativeMinor(input.estimatedValueMinor, 'Estimated value');
+
       const updated: CodmAccount = {
         ...existing,
         tradeType,
@@ -669,7 +772,7 @@ export async function updateAccount(
         remark: assertNonEmptyRemark(input.remark),
         purchaseAmountMinor,
         purchasedAt: purchasedIso,
-        status: isSold ? 'sold' : 'unsold',
+        status: isTraded ? 'traded' : isSold ? 'sold' : 'unsold',
         sellingAmountMinor: isSold
           ? assertPositiveMinor(
               input.sellingAmountMinor ?? existing.sellingAmountMinor ?? 0,
@@ -681,6 +784,8 @@ export async function updateAccount(
           : isSold
             ? assertIsoDate(input.soldAt ?? existing.soldAt ?? now, 'Selling date')
             : null,
+        estimatedValueMinor,
+        carryingBorrowedMinor: nextCarryingBorrowed,
         updatedAt: now,
         version: existing.version + 1,
         syncStatus: 'pending',
@@ -698,10 +803,28 @@ export async function deleteAccount(
 ): Promise<void> {
   await database.transaction(
     'rw',
-    [database.accounts, database.accountFundingAllocations],
+    [database.accounts, database.accountTrades, database.accountFundingAllocations],
     async () => {
       const existing = await database.accounts.get(id);
       if (!existing || existing.deletedAt) return;
+
+      const activeTrades = (await database.accountTrades.toArray()).filter((t) => !t.deletedAt);
+      if (
+        existing.status === 'traded' ||
+        activeTrades.some((t) => t.outgoingAccountId === id)
+      ) {
+        throw new Error(
+          'Cannot delete an account that has been traded. Undo the trade from Trade History first.',
+        );
+      }
+      if (
+        existing.tradeType === 'trade_in' ||
+        activeTrades.some((t) => t.incomingAccountId === id)
+      ) {
+        throw new Error(
+          'Trade-in accounts cannot be deleted directly. Undo the trade from Trade History instead.',
+        );
+      }
 
       const now = new Date().toISOString();
       await database.accounts.put({
@@ -727,6 +850,357 @@ export async function deleteAccount(
           syncStatus: 'pending',
         });
       }
+    },
+  );
+}
+
+export interface ExecuteAccountTradeInput {
+  outgoingAccountId: string;
+  incomingRemark: string;
+  tradeMode: TradeCashMode;
+  cashAmountMinor?: number;
+  extraFundingSource?: FundingSource;
+  extraFundingAllocations?: FundingAllocationInput[];
+  estimatedIncomingValueMinor?: number | null;
+  notes?: string;
+  tradedAt?: string;
+}
+
+export interface ExecuteAccountTradeResult {
+  trade: AccountTrade;
+  outgoingAccount: CodmAccount;
+  incomingAccount: CodmAccount;
+  allocations: AccountFundingAllocation[];
+}
+
+export async function executeAccountTrade(
+  input: ExecuteAccountTradeInput,
+  database: EvannFinanceDB = getActiveDatabase(),
+): Promise<ExecuteAccountTradeResult> {
+  const incomingRemark = assertNonEmptyRemark(input.incomingRemark);
+  const now = new Date().toISOString();
+  const tradedAt = input.tradedAt ? assertIsoDate(input.tradedAt, 'Trade date') : now;
+  const estimatedIncomingValueMinor =
+    input.estimatedIncomingValueMinor === undefined || input.estimatedIncomingValueMinor === null
+      ? null
+      : assertNonNegativeMinor(input.estimatedIncomingValueMinor, 'Estimated value');
+
+  let cashReceivedMinor = 0;
+  let cashPaidMinor = 0;
+  if (input.tradeMode === 'receive_cash') {
+    cashReceivedMinor = assertPositiveMinor(input.cashAmountMinor ?? 0, 'Cash received');
+  } else if (input.tradeMode === 'pay_cash') {
+    cashPaidMinor = assertPositiveMinor(input.cashAmountMinor ?? 0, 'Additional cash paid');
+  } else if (input.cashAmountMinor && input.cashAmountMinor !== 0) {
+    throw new Error('Direct exchange cannot include cash paid or received.');
+  }
+
+  return database.transaction(
+    'rw',
+    [
+      database.accounts,
+      database.accountTrades,
+      database.loans,
+      database.loanRepayments,
+      database.accountFundingAllocations,
+    ],
+    async () => {
+      const outgoing = await database.accounts.get(input.outgoingAccountId);
+      if (!outgoing || outgoing.deletedAt) {
+        throw new Error('Outgoing account record was not found.');
+      }
+      if ((outgoing.tradeType ?? 'purchased') === 'resold') {
+        throw new Error('Completed supplier reselling records cannot be traded.');
+      }
+      if (outgoing.status !== 'unsold') {
+        throw new Error('Only currently unsold owned accounts can be traded.');
+      }
+
+      if (new Date(tradedAt).getTime() < new Date(outgoing.purchasedAt).getTime()) {
+        throw new Error('Trade date cannot precede the outgoing account acquisition date.');
+      }
+
+      const activeTrades = (await database.accountTrades.toArray()).filter((t) => !t.deletedAt);
+      if (activeTrades.some((t) => t.outgoingAccountId === outgoing.id)) {
+        throw new Error('This account has already been traded.');
+      }
+
+      // Validate extra borrowed funding when additional cash is paid
+      let extraFundingSource: FundingSource = 'personal';
+      let normalizedExtraAllocs: FundingAllocationInput[] = [];
+      const requestedExtraSource = input.extraFundingSource ?? 'personal';
+      const requestedExtraAllocs = input.extraFundingAllocations ?? [];
+
+      if (cashPaidMinor === 0) {
+        if (requestedExtraSource !== 'personal' || requestedExtraAllocs.length > 0) {
+          throw new Error('Loan funding can only be selected when paying additional cash.');
+        }
+      } else {
+        const validated = await validateFundingSelection(
+          cashPaidMinor,
+          tradedAt,
+          requestedExtraSource,
+          requestedExtraAllocs,
+          database,
+        );
+        extraFundingSource = validated.fundingSource;
+        normalizedExtraAllocs = validated.normalized;
+      }
+
+      const extraBorrowedMinor = normalizedExtraAllocs.reduce((sum, a) => sum + a.amountMinor, 0);
+
+      let outgoingBorrowedMinor = 0;
+      if (outgoing.tradeType === 'trade_in') {
+        outgoingBorrowedMinor = Math.min(
+          outgoing.purchaseAmountMinor,
+          Math.max(0, outgoing.carryingBorrowedMinor ?? 0),
+        );
+      } else {
+        const outAllocs = (
+          await database.accountFundingAllocations.where('accountId').equals(outgoing.id).toArray()
+        ).filter((a) => !a.deletedAt);
+        outgoingBorrowedMinor = outAllocs.reduce((sum, a) => sum + a.amountMinor, 0);
+      }
+
+      const financials = computeTradeFinancials({
+        outgoingCarryingCostMinor: outgoing.purchaseAmountMinor,
+        outgoingBorrowedMinor,
+        cashReceivedMinor,
+        cashPaidMinor,
+        extraBorrowedMinor,
+      });
+
+      const tradeId = generateRecordId();
+      const operationId = generateRecordId();
+      const incomingAccountId = generateRecordId();
+      const chainId = outgoing.tradeChainId ?? generateRecordId();
+
+      const updatedOutgoing: CodmAccount = {
+        ...outgoing,
+        tradeType: outgoing.tradeType ?? 'purchased',
+        fundingSource: outgoing.fundingSource ?? 'personal',
+        status: 'traded',
+        tradedAt,
+        tradeChainId: chainId,
+        updatedAt: now,
+        version: outgoing.version + 1,
+        syncStatus: 'pending',
+      };
+
+      const incomingAccount: CodmAccount = {
+        id: incomingAccountId,
+        tradeType: 'trade_in',
+        fundingSource: financials.nextFundingSource,
+        remark: incomingRemark,
+        purchaseAmountMinor: financials.incomingCarryingCostMinor,
+        purchasedAt: tradedAt,
+        status: 'unsold',
+        sellingAmountMinor: null,
+        soldAt: null,
+        tradedAt: null,
+        tradeChainId: chainId,
+        sourceTradeId: tradeId,
+        estimatedValueMinor: estimatedIncomingValueMinor,
+        carryingBorrowedMinor: financials.nextBorrowedMinor,
+        createdAt: now,
+        updatedAt: now,
+        deletedAt: null,
+        version: 1,
+        syncStatus: 'pending',
+        lastSyncedAt: null,
+        serverVersion: null,
+      };
+
+      const tradeRecord: AccountTrade = {
+        id: tradeId,
+        chainId,
+        operationId,
+        outgoingAccountId: outgoing.id,
+        incomingAccountId,
+        tradeMode: input.tradeMode,
+        outgoingCarryingCostMinor: outgoing.purchaseAmountMinor,
+        cashReceivedMinor,
+        cashPaidMinor,
+        incomingCarryingCostMinor: financials.incomingCarryingCostMinor,
+        realizedProfitMinor: financials.realizedProfitMinor,
+        extraFundingSource,
+        estimatedIncomingValueMinor,
+        notes: (input.notes ?? '').trim(),
+        tradedAt,
+        createdAt: now,
+        updatedAt: now,
+        deletedAt: null,
+        version: 1,
+        syncStatus: 'pending',
+        lastSyncedAt: null,
+        serverVersion: null,
+      };
+
+      await database.accounts.put(updatedOutgoing);
+      await database.accounts.add(incomingAccount);
+      await database.accountTrades.add(tradeRecord);
+
+      const createdAllocations: AccountFundingAllocation[] = [];
+      for (const item of normalizedExtraAllocs) {
+        const alloc: AccountFundingAllocation = {
+          id: generateRecordId(),
+          accountId: incomingAccountId,
+          loanId: item.loanId,
+          tradeId,
+          amountMinor: item.amountMinor,
+          createdAt: now,
+          updatedAt: now,
+          deletedAt: null,
+          version: 1,
+          syncStatus: 'pending',
+          lastSyncedAt: null,
+          serverVersion: null,
+        };
+        await database.accountFundingAllocations.add(alloc);
+        createdAllocations.push(alloc);
+      }
+
+      return {
+        trade: tradeRecord,
+        outgoingAccount: updatedOutgoing,
+        incomingAccount,
+        allocations: createdAllocations,
+      };
+    },
+  );
+}
+
+export async function undoAccountTrade(
+  tradeId: string,
+  database: EvannFinanceDB = getActiveDatabase(),
+): Promise<void> {
+  await database.transaction(
+    'rw',
+    [
+      database.accounts,
+      database.accountTrades,
+      database.accountFundingAllocations,
+    ],
+    async () => {
+      const trade = await database.accountTrades.get(tradeId);
+      if (!trade || trade.deletedAt) {
+        throw new Error('Trade record not found.');
+      }
+
+      const outgoing = await database.accounts.get(trade.outgoingAccountId);
+      const incoming = await database.accounts.get(trade.incomingAccountId);
+      if (!outgoing || outgoing.deletedAt || !incoming || incoming.deletedAt) {
+        throw new Error('Associated trade accounts could not be found.');
+      }
+
+      const downstreamTrade = (await database.accountTrades.toArray()).find(
+        (t) => !t.deletedAt && t.outgoingAccountId === incoming.id,
+      );
+      if (downstreamTrade || incoming.status === 'traded') {
+        throw new Error(
+          'Cannot undo a historical trade while downstream trades exist. Undo the latest trade first.',
+        );
+      }
+      if (incoming.status === 'sold') {
+        throw new Error(
+          'Undo the sale of the incoming trade-in account before undoing this trade.',
+        );
+      }
+
+      const now = new Date().toISOString();
+      const extraAllocs = (
+        await database.accountFundingAllocations.where('accountId').equals(incoming.id).toArray()
+      ).filter((a) => !a.deletedAt);
+
+      for (const al of extraAllocs) {
+        await database.accountFundingAllocations.put({
+          ...al,
+          deletedAt: now,
+          updatedAt: now,
+          version: al.version + 1,
+          syncStatus: 'pending',
+        });
+      }
+
+      const hasOtherTradesInChain = (await database.accountTrades.toArray()).some(
+        (t) => !t.deletedAt && t.chainId === trade.chainId && t.id !== trade.id,
+      );
+
+      await database.accounts.put({
+        ...outgoing,
+        status: 'unsold',
+        tradedAt: null,
+        tradeChainId: outgoing.sourceTradeId || hasOtherTradesInChain ? outgoing.tradeChainId : null,
+        updatedAt: now,
+        version: outgoing.version + 1,
+        syncStatus: 'pending',
+      });
+
+      await database.accounts.put({
+        ...incoming,
+        deletedAt: now,
+        updatedAt: now,
+        version: incoming.version + 1,
+        syncStatus: 'pending',
+      });
+
+      await database.accountTrades.put({
+        ...trade,
+        deletedAt: now,
+        updatedAt: now,
+        version: trade.version + 1,
+        syncStatus: 'pending',
+      });
+    },
+  );
+}
+
+export async function updateAccountTradeMetadata(
+  input: {
+    id: string;
+    notes: string;
+    estimatedIncomingValueMinor?: number | null;
+  },
+  database: EvannFinanceDB = getActiveDatabase(),
+): Promise<AccountTrade> {
+  return database.transaction(
+    'rw',
+    [database.accountTrades, database.accounts],
+    async () => {
+      const existing = await database.accountTrades.get(input.id);
+      if (!existing || existing.deletedAt) {
+        throw new Error('Trade record not found.');
+      }
+
+      const estimatedIncomingValueMinor =
+        input.estimatedIncomingValueMinor === undefined ||
+        input.estimatedIncomingValueMinor === null
+          ? null
+          : assertNonNegativeMinor(input.estimatedIncomingValueMinor, 'Estimated value');
+
+      const now = new Date().toISOString();
+      const updatedTrade: AccountTrade = {
+        ...existing,
+        notes: input.notes.trim(),
+        estimatedIncomingValueMinor,
+        updatedAt: now,
+        version: existing.version + 1,
+        syncStatus: 'pending',
+      };
+      await database.accountTrades.put(updatedTrade);
+
+      const incoming = await database.accounts.get(existing.incomingAccountId);
+      if (incoming && !incoming.deletedAt) {
+        await database.accounts.put({
+          ...incoming,
+          estimatedValueMinor: estimatedIncomingValueMinor,
+          updatedAt: now,
+          version: incoming.version + 1,
+          syncStatus: 'pending',
+        });
+      }
+
+      return updatedTrade;
     },
   );
 }

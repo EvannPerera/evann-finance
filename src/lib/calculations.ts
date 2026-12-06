@@ -1,5 +1,6 @@
 import type {
   AccountFundingAllocation,
+  AccountTrade,
   CodmAccount,
   Expense,
   FundingSource,
@@ -25,10 +26,81 @@ export interface LoanCalculationContext {
   loans?: Loan[];
   repayments?: LoanRepayment[];
   allocations?: AccountFundingAllocation[];
+  trades?: AccountTrade[];
 }
 
 export function isResoldAccount(account: Pick<CodmAccount, 'tradeType'>): boolean {
   return (account.tradeType ?? 'purchased') === 'resold';
+}
+
+export function isTradeInAccount(account: Pick<CodmAccount, 'tradeType'>): boolean {
+  return account.tradeType === 'trade_in';
+}
+
+export function isTradedAccount(account: Pick<CodmAccount, 'status'>): boolean {
+  return account.status === 'traded';
+}
+
+export function canTradeAccount(account: CodmAccount): boolean {
+  return !account.deletedAt && !isResoldAccount(account) && account.status === 'unsold';
+}
+
+/**
+ * Deterministic Personal-First Cost Recovery attribution for account trade-ins.
+ *
+ * When cash R is received on a trade (outgoing carrying cost C = C_borrowed + C_personal,
+ * additional cash paid P = P_borrowed + P_personal):
+ * - New carrying cost = max(0, C + P - R)
+ * - Immediate realized profit = max(0, R - C - P)
+ * - Unrecovered personal capital = max(0, (C_personal + P_personal) - R)
+ * - Unrecovered borrowed capital = max(0, incomingCarryingCost - nextPersonal)
+ *
+ * Historical loan allocations on the outgoing account remain untouched and are NEVER
+ * duplicated onto the incoming account or restored by trading.
+ */
+export function computeTradeFinancials(input: {
+  outgoingCarryingCostMinor: number;
+  outgoingBorrowedMinor: number;
+  cashReceivedMinor: number;
+  cashPaidMinor: number;
+  extraBorrowedMinor: number;
+}): {
+  incomingCarryingCostMinor: number;
+  realizedProfitMinor: number;
+  nextBorrowedMinor: number;
+  nextPersonalMinor: number;
+  nextFundingSource: FundingSource;
+} {
+  const C = Math.max(0, input.outgoingCarryingCostMinor);
+  const C_borrowed = Math.max(0, Math.min(C, input.outgoingBorrowedMinor));
+  const C_personal = C - C_borrowed;
+  const R = Math.max(0, input.cashReceivedMinor);
+  const P = Math.max(0, input.cashPaidMinor);
+  const P_borrowed = Math.max(0, Math.min(P, input.extraBorrowedMinor));
+  const P_personal = P - P_borrowed;
+
+  const incomingCarryingCostMinor = Math.max(0, C + P - R);
+  const realizedProfitMinor = Math.max(0, R - C - P);
+
+  const personalPool = C_personal + P_personal;
+  const personalRecovered = Math.min(R, personalPool);
+  const nextPersonalMinor = personalPool - personalRecovered;
+  const nextBorrowedMinor = Math.max(0, incomingCarryingCostMinor - nextPersonalMinor);
+
+  const nextFundingSource: FundingSource =
+    nextBorrowedMinor === 0
+      ? 'personal'
+      : nextBorrowedMinor >= incomingCarryingCostMinor && incomingCarryingCostMinor > 0
+        ? 'borrowed'
+        : 'mixed';
+
+  return {
+    incomingCarryingCostMinor,
+    realizedProfitMinor,
+    nextBorrowedMinor,
+    nextPersonalMinor,
+    nextFundingSource,
+  };
 }
 
 export function getLocalTodayDateString(now: Date = new Date()): string {
@@ -79,6 +151,30 @@ export function getAccountFundingBreakdown(
   const accAllocs = allocations.filter(
     (a) => !a.deletedAt && a.accountId === account.id && loanMap.has(a.loanId),
   );
+  if (isTradeInAccount(account)) {
+    const borrowedMinor = Math.min(
+      account.purchaseAmountMinor,
+      Math.max(0, account.carryingBorrowedMinor ?? 0),
+    );
+    const personalMinor = Math.max(0, account.purchaseAmountMinor - borrowedMinor);
+    const derivedSource: FundingSource =
+      borrowedMinor === 0
+        ? 'personal'
+        : borrowedMinor >= account.purchaseAmountMinor && account.purchaseAmountMinor > 0
+          ? 'borrowed'
+          : 'mixed';
+
+    return {
+      fundingSource: derivedSource,
+      borrowedMinor,
+      personalMinor,
+      items: accAllocs.map((allocation) => ({
+        allocation,
+        loan: loanMap.get(allocation.loanId),
+      })),
+    };
+  }
+
   const rawBorrowed = accAllocs.reduce((sum, a) => sum + a.amountMinor, 0);
   const borrowedMinor = Math.min(account.purchaseAmountMinor, rawBorrowed);
   const personalMinor = Math.max(0, account.purchaseAmountMinor - borrowedMinor);
@@ -223,6 +319,17 @@ function isAccountUnsoldAsOf(account: CodmAccount, periodEndMs: number): boolean
     return false;
   }
 
+  if (account.status === 'traded') {
+    if (!account.tradedAt) {
+      return false;
+    }
+    const tradedMs = new Date(account.tradedAt).getTime();
+    if (Number.isNaN(tradedMs)) {
+      return false;
+    }
+    return tradedMs > periodEndMs;
+  }
+
   if (account.status === 'unsold' || account.soldAt === null) {
     return true;
   }
@@ -254,14 +361,22 @@ function summarizePeriod(
   const activeAllocations = (loanContext.allocations ?? []).filter(
     (a) => !a.deletedAt && activeLoanMap.has(a.loanId),
   );
+  const activeTrades = (loanContext.trades ?? []).filter((t) => !t.deletedAt);
 
-  // Index borrowed allocation amounts per account
+  // Index borrowed allocation amounts per account and per trade (new extra borrowed cash only)
   const borrowedByAccount = new Map<string, number>();
+  const borrowedByTrade = new Map<string, number>();
   for (const alloc of activeAllocations) {
     borrowedByAccount.set(
       alloc.accountId,
       (borrowedByAccount.get(alloc.accountId) ?? 0) + alloc.amountMinor,
     );
+    if (alloc.tradeId) {
+      borrowedByTrade.set(
+        alloc.tradeId,
+        (borrowedByTrade.get(alloc.tradeId) ?? 0) + alloc.amountMinor,
+      );
+    }
   }
 
   let accountInvestmentMinor = 0;
@@ -270,6 +385,15 @@ function summarizePeriod(
   let purchasedCount = 0;
   let resoldSupplierCostMinor = 0;
   let resoldCount = 0;
+  let tradeCount = 0;
+  let tradeCashReceivedMinor = 0;
+  let tradeCashPaidMinor = 0;
+  let tradePersonalPaidMinor = 0;
+  let tradeBorrowedPaidMinor = 0;
+  let tradeRealizedProfitMinor = 0;
+  let tradeInSaleProfitMinor = 0;
+  let tradeInUnsoldCount = 0;
+  let tradeInUnsoldCarryingCostMinor = 0;
   let salesRevenueMinor = 0;
   let soldCount = 0;
   let purchasedCodmProfitMinor = 0;
@@ -288,6 +412,35 @@ function summarizePeriod(
         resoldCodmProfitMinor += acc.sellingAmountMinor - acc.purchaseAmountMinor;
         resoldCount += 1;
         soldCount += 1;
+      }
+      continue;
+    }
+
+    if (isTradeInAccount(acc)) {
+      const accBorrowedExposure = Math.min(
+        acc.purchaseAmountMinor,
+        Math.max(0, acc.carryingBorrowedMinor ?? 0),
+      );
+      const accPersonalExposure = Math.max(0, acc.purchaseAmountMinor - accBorrowedExposure);
+
+      if (
+        acc.status === 'sold' &&
+        acc.soldAt !== null &&
+        acc.sellingAmountMinor !== null &&
+        matchesPeriod(acc.soldAt)
+      ) {
+        salesRevenueMinor += acc.sellingAmountMinor;
+        tradeInSaleProfitMinor += acc.sellingAmountMinor - acc.purchaseAmountMinor;
+        soldCount += 1;
+      }
+
+      if (isAccountUnsoldAsOf(acc, periodEndMs)) {
+        tradeInUnsoldCount += 1;
+        tradeInUnsoldCarryingCostMinor += acc.purchaseAmountMinor;
+        unsoldInventoryValueMinor += acc.purchaseAmountMinor;
+        unsoldPersonalCapitalMinor += accPersonalExposure;
+        unsoldBorrowedCapitalMinor += accBorrowedExposure;
+        unsoldInventoryCount += 1;
       }
       continue;
     }
@@ -324,7 +477,25 @@ function summarizePeriod(
     }
   }
 
-  const codmProfitMinor = purchasedCodmProfitMinor + resoldCodmProfitMinor;
+  for (const trade of activeTrades) {
+    if (!matchesPeriod(trade.tradedAt)) continue;
+    tradeCount += 1;
+    tradeCashReceivedMinor += trade.cashReceivedMinor;
+    tradeCashPaidMinor += trade.cashPaidMinor;
+    const tradeBorrowedMinor = Math.min(
+      trade.cashPaidMinor,
+      borrowedByTrade.get(trade.id) ?? borrowedByAccount.get(trade.incomingAccountId) ?? 0,
+    );
+    tradeBorrowedPaidMinor += tradeBorrowedMinor;
+    tradePersonalPaidMinor += Math.max(0, trade.cashPaidMinor - tradeBorrowedMinor);
+    tradeRealizedProfitMinor += trade.realizedProfitMinor;
+  }
+
+  const codmProfitMinor =
+    purchasedCodmProfitMinor +
+    resoldCodmProfitMinor +
+    tradeRealizedProfitMinor +
+    tradeInSaleProfitMinor;
 
   let otherIncomeMinor = 0;
   let otherIncomeCount = 0;
@@ -395,9 +566,11 @@ function summarizePeriod(
   const cashFlowMinor =
     salesRevenueMinor +
     otherIncomeMinor +
-    loansReceivedMinor -
+    loansReceivedMinor +
+    tradeCashReceivedMinor -
     accountInvestmentMinor -
     resoldSupplierCostMinor -
+    tradeCashPaidMinor -
     expensesMinor -
     loanRepaymentsMinor;
 
@@ -408,6 +581,15 @@ function summarizePeriod(
     purchasedCount,
     resoldSupplierCostMinor,
     resoldCount,
+    tradeCount,
+    tradeCashReceivedMinor,
+    tradeCashPaidMinor,
+    tradePersonalPaidMinor,
+    tradeBorrowedPaidMinor,
+    tradeRealizedProfitMinor,
+    tradeInSaleProfitMinor,
+    tradeInUnsoldCount,
+    tradeInUnsoldCarryingCostMinor,
     salesRevenueMinor,
     soldCount,
     purchasedCodmProfitMinor,
@@ -585,6 +767,13 @@ export function buildUnifiedTransactions(
     );
   }
 
+  const accountMap = new Map<string, CodmAccount>();
+  for (const acc of accounts) {
+    if (!acc.deletedAt) {
+      accountMap.set(acc.id, acc);
+    }
+  }
+
   for (const acc of accounts) {
     if (acc.deletedAt) continue;
 
@@ -607,24 +796,27 @@ export function buildUnifiedTransactions(
       continue;
     }
 
-    const borrowedMinor = Math.min(
-      acc.purchaseAmountMinor,
-      borrowedByAccount.get(acc.id) ?? 0,
-    );
-    const personalMinor = Math.max(0, acc.purchaseAmountMinor - borrowedMinor);
+    if (!isTradeInAccount(acc)) {
+      const borrowedMinor = Math.min(
+        acc.purchaseAmountMinor,
+        borrowedByAccount.get(acc.id) ?? 0,
+      );
+      const personalMinor = Math.max(0, acc.purchaseAmountMinor - borrowedMinor);
 
-    items.push({
-      id: `purchase:${acc.id}`,
-      sourceId: acc.id,
-      kind: 'account_purchase',
-      remark: acc.remark,
-      amountMinor: acc.purchaseAmountMinor,
-      borrowedMinor: borrowedMinor > 0 ? borrowedMinor : undefined,
-      personalMinor: borrowedMinor > 0 ? personalMinor : undefined,
-      signedCashFlowMinor: -acc.purchaseAmountMinor,
-      occurredAt: acc.purchasedAt,
-      syncStatus: acc.syncStatus,
-    });
+      items.push({
+        id: `purchase:${acc.id}`,
+        sourceId: acc.id,
+        kind: 'account_purchase',
+        remark: acc.remark,
+        amountMinor: acc.purchaseAmountMinor,
+        borrowedMinor: borrowedMinor > 0 ? borrowedMinor : undefined,
+        personalMinor: borrowedMinor > 0 ? personalMinor : undefined,
+        tradeChainId: acc.tradeChainId ?? undefined,
+        signedCashFlowMinor: -acc.purchaseAmountMinor,
+        occurredAt: acc.purchasedAt,
+        syncStatus: acc.syncStatus,
+      });
+    }
 
     if (acc.status === 'sold' && acc.soldAt !== null && acc.sellingAmountMinor !== null) {
       items.push({
@@ -633,12 +825,41 @@ export function buildUnifiedTransactions(
         kind: 'account_sale',
         remark: acc.remark,
         amountMinor: acc.sellingAmountMinor,
+        tradeChainId: acc.tradeChainId ?? undefined,
         signedCashFlowMinor: acc.sellingAmountMinor,
         profitMinor: acc.sellingAmountMinor - acc.purchaseAmountMinor,
         occurredAt: acc.soldAt,
         syncStatus: acc.syncStatus,
       });
     }
+  }
+
+  for (const trade of loanContext.trades ?? []) {
+    if (trade.deletedAt) continue;
+    const outAcc = accountMap.get(trade.outgoingAccountId);
+    const inAcc = accountMap.get(trade.incomingAccountId);
+    const signedCash = trade.cashReceivedMinor - trade.cashPaidMinor;
+    items.push({
+      id: `trade:${trade.id}`,
+      sourceId: trade.id,
+      secondaryId: trade.chainId,
+      kind: 'account_trade',
+      remark: `${outAcc?.remark ?? 'Account'} → ${inAcc?.remark ?? 'Trade-In'}`,
+      amountMinor:
+        trade.tradeMode === 'receive_cash'
+          ? trade.cashReceivedMinor
+          : trade.tradeMode === 'pay_cash'
+            ? trade.cashPaidMinor
+            : trade.incomingCarryingCostMinor,
+      cashReceivedMinor: trade.cashReceivedMinor,
+      cashPaidMinor: trade.cashPaidMinor,
+      carryingCostAfterMinor: trade.incomingCarryingCostMinor,
+      tradeChainId: trade.chainId,
+      signedCashFlowMinor: signedCash,
+      profitMinor: trade.realizedProfitMinor > 0 ? trade.realizedProfitMinor : undefined,
+      occurredAt: trade.tradedAt,
+      syncStatus: trade.syncStatus,
+    });
   }
 
   for (const loan of activeLoans) {
@@ -706,4 +927,158 @@ export function buildUnifiedTransactions(
 
   items.sort((a, b) => new Date(b.occurredAt).getTime() - new Date(a.occurredAt).getTime());
   return items;
+}
+
+export interface TradeChainStep {
+  trade: AccountTrade;
+  outgoingAccount?: CodmAccount;
+  incomingAccount?: CodmAccount;
+  extraAllocations: Array<{ allocation: AccountFundingAllocation; loan?: Loan }>;
+}
+
+export interface TradeChainSummary {
+  chainId: string;
+  originAccount?: CodmAccount;
+  currentAccount?: CodmAccount;
+  steps: TradeChainStep[];
+  linkedLoanAllocations: Array<{
+    allocation: AccountFundingAllocation;
+    loan?: Loan;
+    account?: CodmAccount;
+    isOriginAllocation: boolean;
+  }>;
+  linkedLoans: Array<{
+    accountId: string;
+    loanId: string;
+    tradeId: string | null;
+    lenderName: string;
+    allocatedMinor: number;
+  }>;
+  originalPurchaseMinor: number;
+  totalCashPaidInTradesMinor: number;
+  totalCashReceivedInTradesMinor: number;
+  finalSaleMinor: number;
+  finalSaleProfitMinor: number;
+  currentCarryingCostMinor: number;
+  totalTradeRealizedProfitMinor: number;
+  totalCashInvestedMinor: number;
+  totalCashRecoveredMinor: number;
+  currentUnrecoveredInvestmentMinor: number;
+  cumulativeRealizedProfitMinor: number;
+}
+
+export function buildTradeChainSummary(
+  chainId: string,
+  accounts: CodmAccount[],
+  trades: AccountTrade[],
+  allocations: AccountFundingAllocation[],
+  loans: Loan[],
+): TradeChainSummary | null {
+  const activeAccounts = accounts.filter((a) => !a.deletedAt);
+  const accById = new Map(activeAccounts.map((a) => [a.id, a]));
+  const loanById = new Map(loans.filter((l) => !l.deletedAt).map((l) => [l.id, l]));
+  const activeAllocs = allocations.filter((a) => !a.deletedAt && loanById.has(a.loanId));
+
+  const chainTrades = trades
+    .filter((t) => !t.deletedAt && t.chainId === chainId)
+    .sort((a, b) => {
+      const diff = new Date(a.tradedAt).getTime() - new Date(b.tradedAt).getTime();
+      return diff !== 0 ? diff : a.createdAt.localeCompare(b.createdAt);
+    });
+
+  if (chainTrades.length === 0) {
+    return null;
+  }
+
+  // Order steps topologically by outgoing -> incoming when timestamps match
+  const orderedSteps: AccountTrade[] = [];
+  const stepByOutgoing = new Map(chainTrades.map((t) => [t.outgoingAccountId, t]));
+  const incomingSet = new Set(chainTrades.map((t) => t.incomingAccountId));
+  let cur = chainTrades.find((t) => !incomingSet.has(t.outgoingAccountId)) ?? chainTrades[0];
+  const visitedIds = new Set<string>();
+  while (cur && !visitedIds.has(cur.id)) {
+    visitedIds.add(cur.id);
+    orderedSteps.push(cur);
+    cur = stepByOutgoing.get(cur.incomingAccountId) as AccountTrade;
+  }
+  for (const t of chainTrades) {
+    if (!visitedIds.has(t.id)) {
+      orderedSteps.push(t);
+    }
+  }
+
+  const originAccount = accById.get(orderedSteps[0].outgoingAccountId);
+  const currentAccount = accById.get(orderedSteps[orderedSteps.length - 1].incomingAccountId);
+
+  const chainAccountIds = new Set<string>();
+  for (const step of orderedSteps) {
+    chainAccountIds.add(step.outgoingAccountId);
+    chainAccountIds.add(step.incomingAccountId);
+  }
+
+  const steps: TradeChainStep[] = orderedSteps.map((trade) => {
+    const stepAllocs = activeAllocs
+      .filter((al) => al.tradeId === trade.id || (!al.tradeId && al.accountId === trade.incomingAccountId))
+      .map((allocation) => ({ allocation, loan: loanById.get(allocation.loanId) }));
+    return {
+      trade,
+      outgoingAccount: accById.get(trade.outgoingAccountId),
+      incomingAccount: accById.get(trade.incomingAccountId),
+      extraAllocations: stepAllocs,
+    };
+  });
+
+  const linkedLoanAllocations = activeAllocs
+    .filter((al) => chainAccountIds.has(al.accountId))
+    .map((allocation) => ({
+      allocation,
+      loan: loanById.get(allocation.loanId),
+      account: accById.get(allocation.accountId),
+      isOriginAllocation: originAccount ? allocation.accountId === originAccount.id : false,
+    }));
+
+  const originPurchase = originAccount?.purchaseAmountMinor ?? orderedSteps[0].outgoingCarryingCostMinor;
+  const totalCashPaidInTrades = orderedSteps.reduce((s, t) => s + t.cashPaidMinor, 0);
+  const totalCashReceivedInTrades = orderedSteps.reduce((s, t) => s + t.cashReceivedMinor, 0);
+  const immediateTradeProfits = orderedSteps.reduce((s, t) => s + t.realizedProfitMinor, 0);
+
+  const finalSaleProceeds =
+    currentAccount?.status === 'sold' && currentAccount.sellingAmountMinor !== null
+      ? currentAccount.sellingAmountMinor
+      : 0;
+  const finalSaleProfit =
+    currentAccount?.status === 'sold' && currentAccount.sellingAmountMinor !== null
+      ? currentAccount.sellingAmountMinor - currentAccount.purchaseAmountMinor
+      : 0;
+
+  const currentCarryingCostMinor =
+    currentAccount && currentAccount.status === 'unsold'
+      ? currentAccount.purchaseAmountMinor
+      : 0;
+
+  return {
+    chainId,
+    originAccount,
+    currentAccount,
+    steps,
+    linkedLoanAllocations,
+    linkedLoans: linkedLoanAllocations.map((item) => ({
+      accountId: item.allocation.accountId,
+      loanId: item.allocation.loanId,
+      tradeId: item.allocation.tradeId ?? null,
+      lenderName: item.loan?.lenderName ?? 'Loan',
+      allocatedMinor: item.allocation.amountMinor,
+    })),
+    originalPurchaseMinor: originPurchase,
+    totalCashPaidInTradesMinor: totalCashPaidInTrades,
+    totalCashReceivedInTradesMinor: totalCashReceivedInTrades,
+    finalSaleMinor: finalSaleProceeds,
+    finalSaleProfitMinor: finalSaleProfit,
+    currentCarryingCostMinor,
+    totalTradeRealizedProfitMinor: immediateTradeProfits,
+    totalCashInvestedMinor: originPurchase + totalCashPaidInTrades,
+    totalCashRecoveredMinor: totalCashReceivedInTrades + finalSaleProceeds,
+    currentUnrecoveredInvestmentMinor: currentCarryingCostMinor,
+    cumulativeRealizedProfitMinor: immediateTradeProfits + finalSaleProfit,
+  };
 }

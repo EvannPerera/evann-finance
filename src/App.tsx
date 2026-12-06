@@ -3,6 +3,8 @@ import { Header } from './components/Header';
 import { PwaUpdateBanner } from './components/PwaUpdateBanner';
 import { QuickForms } from './components/modals/QuickForms';
 import { SettingsModal } from './components/modals/SettingsModal';
+import { TradeAccountModal } from './components/modals/TradeAccountModal';
+import { TradeHistoryModal } from './components/modals/TradeHistoryModal';
 import { FinanceProvider, useFinance } from './context/FinanceContext';
 import { AccountsView } from './views/AccountsView';
 import { HomeView } from './views/HomeView';
@@ -25,6 +27,8 @@ function AppShell() {
       </main>
       <BottomNav />
       <QuickForms />
+      <TradeAccountModal />
+      <TradeHistoryModal />
       <SettingsModal />
       <PwaUpdateBanner />
     </div>

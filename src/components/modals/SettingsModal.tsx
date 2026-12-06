@@ -23,6 +23,7 @@ import { formatLocalDateFull } from '../../lib/dates';
 import { resolveSyncConflict } from '../../lib/sync';
 import type {
   AccountFundingAllocation,
+  AccountTrade,
   BackupPayload,
   CodmAccount,
   Expense,
@@ -62,6 +63,7 @@ export function SettingsModal() {
 
   const [backupMessage, setBackupMessage] = useState<string | null>(null);
   const [backupError, setBackupError] = useState<string | null>(null);
+  const [conflictError, setConflictError] = useState<string | null>(null);
   const [pendingImport, setPendingImport] = useState<BackupPayload | null>(null);
   const [confirmSignOutOpen, setConfirmSignOutOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -106,7 +108,7 @@ export function SettingsModal() {
       a.remove();
       URL.revokeObjectURL(url);
       setBackupMessage(
-        `Exported ${payload.accounts.length} accounts, ${payload.loans?.length ?? 0} loans, ${payload.loanRepayments?.length ?? 0} repayments, ${payload.expenses.length} expenses, ${payload.otherIncomes.length} incomes.`,
+        `Exported ${payload.accounts.length} accounts, ${payload.accountTrades?.length ?? 0} trades, ${payload.loans?.length ?? 0} loans, ${payload.loanRepayments?.length ?? 0} repayments, ${payload.expenses.length} expenses, ${payload.otherIncomes.length} incomes.`,
       );
     } catch (err) {
       setBackupError(err instanceof Error ? err.message : 'Export failed.');
@@ -138,7 +140,7 @@ export function SettingsModal() {
       const summary = await importBackupPayload(pendingImport, activeDb);
       setPendingImport(null);
       setBackupMessage(
-        `Restored ${summary.accounts} accounts, ${summary.loans} loans, ${summary.loanRepayments} repayments, ${summary.expenses} expenses, and ${summary.otherIncomes} incomes.`,
+        `Restored ${summary.accounts} accounts, ${summary.accountTrades} trades, ${summary.loans} loans, ${summary.loanRepayments} repayments, ${summary.expenses} expenses, and ${summary.otherIncomes} incomes.`,
       );
     } catch (err) {
       setPendingImport(null);
@@ -351,6 +353,9 @@ export function SettingsModal() {
                     if (c.entityType === 'account') {
                       return (rec as CodmAccount).purchaseAmountMinor;
                     }
+                    if (c.entityType === 'account_trade') {
+                      return (rec as AccountTrade).incomingCarryingCostMinor;
+                    }
                     if (c.entityType === 'loan') {
                       return (rec as Loan).principalAmountMinor;
                     }
@@ -365,6 +370,9 @@ export function SettingsModal() {
                   const getConflictLabel = (
                     rec: SyncConflict['localRecord'],
                   ): string => {
+                    if (c.entityType === 'account_trade') {
+                      return (rec as AccountTrade).notes || 'Account trade-in';
+                    }
                     if (c.entityType === 'loan') {
                       return (rec as Loan).lenderName;
                     }
@@ -388,6 +396,11 @@ export function SettingsModal() {
                       <p className="break-words font-semibold text-slate-900 dark:text-slate-100">
                         {getConflictLabel(c.localRecord)} ({c.entityType})
                       </p>
+                      {c.reason && (
+                        <p className="mt-0.5 text-[11px] text-amber-700 dark:text-amber-300">
+                          {c.reason}
+                        </p>
+                      )}
                       <div className="mt-1.5 grid grid-cols-2 gap-2 text-[11px] text-slate-600 dark:text-slate-300">
                         <div className="min-w-0 rounded-lg bg-slate-100 p-2 dark:bg-slate-800">
                           <span className="block font-medium">This Device</span>
@@ -401,14 +414,36 @@ export function SettingsModal() {
                       <div className="mt-2 grid grid-cols-2 gap-2">
                         <button
                           type="button"
-                          onClick={() => void resolveSyncConflict(c.id, 'keep_local', activeDb)}
+                          onClick={() => {
+                            setConflictError(null);
+                            void resolveSyncConflict(c.id, 'keep_local', activeDb).catch(
+                              (err: unknown) => {
+                                setConflictError(
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'Unable to keep local version.',
+                                );
+                              },
+                            );
+                          }}
                           className="min-h-[40px] rounded-lg bg-slate-900 px-2 font-semibold text-white dark:bg-slate-700"
                         >
                           Keep Mine
                         </button>
                         <button
                           type="button"
-                          onClick={() => void resolveSyncConflict(c.id, 'keep_remote', activeDb)}
+                          onClick={() => {
+                            setConflictError(null);
+                            void resolveSyncConflict(c.id, 'keep_remote', activeDb).catch(
+                              (err: unknown) => {
+                                setConflictError(
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'Unable to keep cloud version.',
+                                );
+                              },
+                            );
+                          }}
                           className="min-h-[40px] rounded-lg bg-emerald-600 px-2 font-semibold text-white"
                         >
                           Keep Cloud
@@ -417,6 +452,11 @@ export function SettingsModal() {
                     </div>
                   );
                 })}
+                {conflictError && (
+                  <p className="rounded-xl bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-400">
+                    {conflictError}
+                  </p>
+                )}
               </div>
             </section>
           )}
@@ -491,7 +531,7 @@ export function SettingsModal() {
         title="Replace existing records?"
         description={
           pendingImport
-            ? `This backup contains ${pendingImport.accounts.length} accounts, ${pendingImport.loans?.length ?? 0} loans, ${pendingImport.expenses.length} expenses, and ${pendingImport.otherIncomes.length} other incomes. Restoring it will replace all current records on this device.`
+            ? `This backup contains ${pendingImport.accounts.length} accounts, ${pendingImport.accountTrades?.length ?? 0} trades, ${pendingImport.loans?.length ?? 0} loans, ${pendingImport.expenses.length} expenses, and ${pendingImport.otherIncomes.length} other incomes. Restoring it will replace all current records on this device.`
             : ''
         }
         confirmLabel="Replace & Restore"

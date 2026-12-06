@@ -8,7 +8,10 @@ export type ParseCurrencyResult =
  * Parses a user-entered currency string (e.g. "1500", "1,500.50") into integer minor units (cents).
  * Rejects empty strings, negative numbers, zero, non-numeric characters, and >2 decimal places.
  */
-export function parseCurrencyInput(raw: string): ParseCurrencyResult {
+export function parseCurrencyInput(
+  raw: string,
+  options?: { allowZero?: boolean },
+): ParseCurrencyResult {
   const cleaned = raw.trim().replace(/,/g, '').replace(/\s+/g, '');
 
   if (!cleaned) {
@@ -42,7 +45,7 @@ export function parseCurrencyInput(raw: string): ParseCurrencyResult {
     return { ok: false, error: 'Amount exceeds supported limit.' };
   }
 
-  if (valueMinor <= 0) {
+  if (valueMinor < 0 || (!options?.allowZero && valueMinor === 0)) {
     return { ok: false, error: 'Amount must be greater than zero.' };
   }
 

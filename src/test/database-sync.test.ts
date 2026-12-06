@@ -15,23 +15,27 @@ import {
   deleteLoan,
   deleteLoanRepayment,
   deleteOtherIncome,
+  executeAccountTrade,
   getDatabaseForUser,
   markAccountSold,
   setActiveDatabaseUser,
   undoAccountSale,
+  undoAccountTrade,
   updateAccount,
+  updateAccountTradeMetadata,
   updateExpense,
   updateLoan,
   updateLoanRepayment,
   updateOtherIncome,
 } from '../db/database';
+import { computeTradeFinancials } from '../lib/calculations';
 import {
   resolveSyncConflict,
   runSync,
   type RemoteDataset,
   type RemoteSyncAdapter,
 } from '../lib/sync';
-import type { CodmAccount, Expense } from '../types/finance';
+import type { AccountFundingAllocation, AccountTrade, CodmAccount, Expense } from '../types/finance';
 
 function createMemoryAdapter(initial?: Partial<RemoteDataset>): {
   adapter: RemoteSyncAdapter;
@@ -45,6 +49,7 @@ function createMemoryAdapter(initial?: Partial<RemoteDataset>): {
     loans: [...(initial?.loans ?? [])],
     loanRepayments: [...(initial?.loanRepayments ?? [])],
     accountFundingAllocations: [...(initial?.accountFundingAllocations ?? [])],
+    accountTrades: [...(initial?.accountTrades ?? [])],
   };
   const pushOrder: string[] = [];
 
@@ -66,6 +71,7 @@ function createMemoryAdapter(initial?: Partial<RemoteDataset>): {
         loans: store.loans.map((l) => ({ ...l })),
         loanRepayments: store.loanRepayments.map((r) => ({ ...r })),
         accountFundingAllocations: store.accountFundingAllocations.map((al) => ({ ...al })),
+        accountTrades: (store.accountTrades ?? []).map((t) => ({ ...t })),
       };
     },
     async upsertAccountWithAllocations(_userId, record, activeAllocations) {
@@ -87,8 +93,8 @@ function createMemoryAdapter(initial?: Partial<RemoteDataset>): {
       const desiredLoanIds = new Set(activeAllocations.map((a) => a.loanId));
       store.accountFundingAllocations = store.accountFundingAllocations.map((prev) =>
         prev.accountId === record.id &&
-        !prev.deletedAt &&
-        (record.deletedAt !== null || !desiredLoanIds.has(prev.loanId))
+          !prev.deletedAt &&
+          (record.deletedAt !== null || !desiredLoanIds.has(prev.loanId))
           ? { ...prev, deletedAt: record.updatedAt, version: prev.version + 1 }
           : prev,
       );
@@ -146,6 +152,188 @@ function createMemoryAdapter(initial?: Partial<RemoteDataset>): {
         : Math.max(1, record.version);
       upsertById(store.loanRepayments, { ...record, version: nextVersion });
       return nextVersion;
+    },
+    async executeAccountTrade(_userId, { trade, outgoingAccount, incomingAccount, extraAllocations }) {
+      pushOrder.push(`trade:${trade.id}:exec`);
+      const existingOp = (store.accountTrades ?? []).find(
+        (t) => t.operationId === trade.operationId,
+      );
+      if (existingOp) {
+        const expectedCashR = trade.tradeMode === 'receive_cash' ? trade.cashReceivedMinor : 0;
+        const expectedCashP = trade.tradeMode === 'pay_cash' ? trade.cashPaidMinor : 0;
+        if (
+          existingOp.outgoingAccountId !== trade.outgoingAccountId ||
+          existingOp.incomingAccountId !== trade.incomingAccountId ||
+          existingOp.tradeMode !== trade.tradeMode ||
+          existingOp.cashReceivedMinor !== expectedCashR ||
+          existingOp.cashPaidMinor !== expectedCashP
+        ) {
+          throw new Error(
+            `Idempotency conflict: operation_id ${trade.operationId} was already committed with a different payload.`,
+          );
+        }
+        const out = store.accounts.find((a) => a.id === existingOp.outgoingAccountId)!;
+        const inc = store.accounts.find((a) => a.id === existingOp.incomingAccountId)!;
+        const allocs = store.accountFundingAllocations.filter(
+          (al) => !al.deletedAt && al.tradeId === existingOp.id,
+        );
+        return {
+          reconciled: true,
+          alreadyApplied: true,
+          trade: { ...existingOp },
+          outgoingAccount: { ...out },
+          incomingAccount: { ...inc },
+          allocations: allocs.map((a) => ({ ...a })),
+        };
+      }
+
+      const srvOut = store.accounts.find((a) => a.id === outgoingAccount.id);
+      if (!srvOut || srvOut.deletedAt || srvOut.status !== 'unsold') {
+        throw new Error('Outgoing account is no longer available for trading.');
+      }
+      if (srvOut.version !== outgoingAccount.serverVersion) {
+        throw new Error(`Concurrency conflict: outgoing account ${srvOut.id} modified remotely.`);
+      }
+
+      const fin = computeTradeFinancials({
+        outgoingCarryingCostMinor: srvOut.purchaseAmountMinor,
+        outgoingBorrowedMinor: srvOut.carryingBorrowedMinor ?? 0,
+        cashReceivedMinor: trade.cashReceivedMinor,
+        cashPaidMinor: trade.cashPaidMinor,
+        extraBorrowedMinor: extraAllocations.reduce((s, a) => s + a.amountMinor, 0),
+      });
+
+      const chainId = srvOut.tradeChainId ?? trade.chainId;
+      const committedOut: CodmAccount = {
+        ...srvOut,
+        status: 'traded',
+        tradedAt: trade.tradedAt,
+        tradeChainId: chainId,
+        version: srvOut.version + 1,
+      };
+      const committedIn: CodmAccount = {
+        ...incomingAccount,
+        tradeType: 'trade_in',
+        fundingSource: fin.nextFundingSource,
+        purchaseAmountMinor: fin.incomingCarryingCostMinor,
+        purchasedAt: trade.tradedAt,
+        status: 'unsold',
+        sellingAmountMinor: null,
+        soldAt: null,
+        tradedAt: null,
+        tradeChainId: chainId,
+        sourceTradeId: trade.id,
+        carryingBorrowedMinor: fin.nextBorrowedMinor,
+        version: 1,
+      };
+      const committedTrade: AccountTrade = {
+        ...trade,
+        chainId,
+        outgoingCarryingCostMinor: srvOut.purchaseAmountMinor,
+        incomingCarryingCostMinor: fin.incomingCarryingCostMinor,
+        realizedProfitMinor: fin.realizedProfitMinor,
+        version: 1,
+      };
+      const committedAllocs: AccountFundingAllocation[] = extraAllocations.map((al) => ({
+        ...al,
+        accountId: committedIn.id,
+        tradeId: committedTrade.id,
+        version: 1,
+      }));
+
+      upsertById(store.accounts, committedOut);
+      upsertById(store.accounts, committedIn);
+      store.accountTrades = store.accountTrades ?? [];
+      upsertById(store.accountTrades, committedTrade);
+      for (const al of committedAllocs) {
+        upsertById(store.accountFundingAllocations, al);
+      }
+
+      return {
+        reconciled: false,
+        alreadyApplied: false,
+        trade: { ...committedTrade },
+        outgoingAccount: { ...committedOut },
+        incomingAccount: { ...committedIn },
+        allocations: committedAllocs.map((a) => ({ ...a })),
+      };
+    },
+    async undoAccountTrade(_userId, { trade, outgoingAccount, incomingAccount }) {
+      pushOrder.push(`trade:${trade.id}:undo`);
+      store.accountTrades = store.accountTrades ?? [];
+      const srvTrade = store.accountTrades.find((t) => t.id === trade.id);
+      if (!srvTrade) throw new Error('Trade not found.');
+      if (srvTrade.deletedAt) {
+        return {
+          alreadyUndone: true,
+          trade: { ...srvTrade },
+          outgoingAccount: { ...store.accounts.find((a) => a.id === srvTrade.outgoingAccountId)! },
+          incomingAccount: { ...store.accounts.find((a) => a.id === srvTrade.incomingAccountId)! },
+        };
+      }
+      const srvOut = store.accounts.find((a) => a.id === outgoingAccount.id)!;
+      const srvIn = store.accounts.find((a) => a.id === incomingAccount.id)!;
+      if (srvIn.status !== 'unsold') {
+        throw new Error('Cannot undo trade because incoming account is sold or traded further.');
+      }
+
+      const undoneAt = trade.deletedAt ?? new Date().toISOString();
+      const nextTrade: AccountTrade = {
+        ...srvTrade,
+        deletedAt: undoneAt,
+        updatedAt: undoneAt,
+        version: srvTrade.version + 1,
+      };
+      const nextIn: CodmAccount = {
+        ...srvIn,
+        deletedAt: undoneAt,
+        updatedAt: undoneAt,
+        version: srvIn.version + 1,
+      };
+      const nextOut: CodmAccount = {
+        ...srvOut,
+        status: 'unsold',
+        tradedAt: null,
+        tradeChainId: (srvOut.tradeType ?? 'purchased') === 'purchased' ? null : srvOut.tradeChainId,
+        updatedAt: undoneAt,
+        version: srvOut.version + 1,
+      };
+      store.accountFundingAllocations = store.accountFundingAllocations.map((al) =>
+        al.tradeId === srvTrade.id && !al.deletedAt
+          ? { ...al, deletedAt: undoneAt, updatedAt: undoneAt, version: al.version + 1 }
+          : al,
+      );
+      upsertById(store.accountTrades, nextTrade);
+      upsertById(store.accounts, nextIn);
+      upsertById(store.accounts, nextOut);
+      return {
+        alreadyUndone: false,
+        trade: { ...nextTrade },
+        outgoingAccount: { ...nextOut },
+        incomingAccount: { ...nextIn },
+      };
+    },
+    async updateAccountTradeMetadata(_userId, { trade }) {
+      pushOrder.push(`trade:${trade.id}:meta`);
+      store.accountTrades = store.accountTrades ?? [];
+      const srvTrade = store.accountTrades.find((t) => t.id === trade.id)!;
+      const srvIn = store.accounts.find((a) => a.id === srvTrade.incomingAccountId)!;
+      const nextTrade: AccountTrade = {
+        ...srvTrade,
+        notes: trade.notes,
+        estimatedIncomingValueMinor: trade.estimatedIncomingValueMinor,
+        updatedAt: trade.updatedAt,
+        version: srvTrade.version + 1,
+      };
+      const nextIn: CodmAccount = {
+        ...srvIn,
+        estimatedValueMinor: trade.estimatedIncomingValueMinor,
+        updatedAt: trade.updatedAt,
+        version: srvIn.version + 1,
+      };
+      upsertById(store.accountTrades, nextTrade);
+      upsertById(store.accounts, nextIn);
+      return { trade: { ...nextTrade }, incomingAccount: { ...nextIn } };
     },
   };
 
@@ -289,6 +477,7 @@ describe('IndexedDB persistence, CRUD, backup, and sync', () => {
       loans: 0,
       loanRepayments: 0,
       accountFundingAllocations: 0,
+      accountTrades: 0,
     });
     expect(await testDb.expenses.count()).toBe(1);
   });
@@ -493,9 +682,9 @@ describe('IndexedDB persistence, CRUD, backup, and sync', () => {
     expect(syncRes.pushedCount).toBe(1);
     expect(store.accounts[0].tradeType).toBe('resold');
 
-    // Export v3 backup and verify backwards-compatible import of v1 backup
+    // Export v4 backup and verify backwards-compatible import of v1 backup
     const v3Payload = await exportBackupPayload(testDb);
-    expect(v3Payload.schemaVersion).toBe(3);
+    expect(v3Payload.schemaVersion).toBe(4);
     expect(v3Payload.accounts[0].tradeType).toBe('resold');
     expect(v3Payload.accounts[0].fundingSource).toBe('personal');
 
@@ -778,9 +967,9 @@ describe('IndexedDB persistence, CRUD, backup, and sync', () => {
     // Deleting loanB blocked while funding allocations reference it
     await expect(deleteLoan(loanB.id, testDb)).rejects.toThrow(/Cannot delete/i);
 
-    // v3 Backup preserves everything, while v1/v2 backup import MUST be rejected while loans exist
+    // v4 Backup preserves everything, while v1/v2 backup import MUST be rejected while loans exist
     const v3Backup = await exportBackupPayload(testDb);
-    expect(v3Backup.schemaVersion).toBe(3);
+    expect(v3Backup.schemaVersion).toBe(4);
     expect(v3Backup.loans).toHaveLength(2);
     expect(v3Backup.loanRepayments).toHaveLength(1);
     expect(v3Backup.accountFundingAllocations).toHaveLength(3);
@@ -1149,5 +1338,424 @@ describe('IndexedDB persistence, CRUD, backup, and sync', () => {
     expect((await testDb.accounts.get(acc.id))?.remark).toBe('Remote Concurrent Commit');
     expect((await testDb.accounts.get(acc.id))?.syncStatus).toBe('synced');
     expect(await testDb.syncConflicts.count()).toBe(0);
+  });
+
+  it('executes local multi-hop trade chains, validates guards, safely undoes latest trade, and protects v4 backups', async () => {
+    const l1 = await createLoan(
+      { lenderName: 'Trade Loan 1', principalAmountMinor: 10_000_000, borrowedAt: '2026-09-01T10:00:00Z' },
+      testDb,
+    );
+    const l2 = await createLoan(
+      { lenderName: 'Trade Loan 2', principalAmountMinor: 5_000_000, borrowedAt: '2026-09-01T10:00:00Z' },
+      testDb,
+    );
+    const accA = await createAccount(
+      {
+        remark: 'Origin Mixed',
+        purchaseAmountMinor: 10_000_000,
+        purchasedAt: '2026-09-02T10:00:00Z',
+        fundingSource: 'mixed',
+        fundingAllocations: [{ loanId: l1.id, amountMinor: 6_000_000 }],
+      },
+      testDb,
+    );
+
+    // Resold accounts cannot be traded
+    const resold = await createResoldAccount(
+      {
+        remark: 'Resold Only',
+        supplierCostMinor: 2_000_000,
+        sellingPriceMinor: 3_000_000,
+      },
+      testDb,
+    );
+    await expect(
+      executeAccountTrade(
+        {
+          outgoingAccountId: resold.id,
+          incomingRemark: 'Invalid',
+          tradeMode: 'direct_exchange',
+        },
+        testDb,
+      ),
+    ).rejects.toThrow(/reselling records cannot be traded/i);
+
+    // Hop 1: Pay 20k extra borrowed from l2 -> B carries 120k (40k personal + 80k borrowed)
+    const hop1 = await executeAccountTrade(
+      {
+        outgoingAccountId: accA.id,
+        incomingRemark: 'Account B',
+        tradeMode: 'pay_cash',
+        cashAmountMinor: 2_000_000,
+        extraFundingSource: 'borrowed',
+        extraFundingAllocations: [{ loanId: l2.id, amountMinor: 2_000_000 }],
+        tradedAt: '2026-09-05T10:00:00Z',
+      },
+      testDb,
+    );
+    expect(hop1.incomingAccount.purchaseAmountMinor).toBe(12_000_000);
+    expect(hop1.incomingAccount.carryingBorrowedMinor).toBe(8_000_000);
+    expect(hop1.incomingAccount.fundingSource).toBe('mixed');
+
+    // Hop 2: Receive 50k cash -> Personal-First leaves C with 70k carrying cost (all 70k borrowed)
+    const hop2 = await executeAccountTrade(
+      {
+        outgoingAccountId: hop1.incomingAccount.id,
+        incomingRemark: 'Account C',
+        tradeMode: 'receive_cash',
+        cashAmountMinor: 5_000_000,
+        tradedAt: '2026-09-08T10:00:00Z',
+      },
+      testDb,
+    );
+    expect(hop2.incomingAccount.purchaseAmountMinor).toBe(7_000_000);
+    expect(hop2.incomingAccount.carryingBorrowedMinor).toBe(7_000_000);
+    expect(hop2.incomingAccount.fundingSource).toBe('borrowed');
+
+    // Intermediate trade (hop1) cannot be deleted, cost-edited, or undone while hop2 exists
+    await expect(undoAccountTrade(hop1.trade.id, testDb)).rejects.toThrow(/downstream/i);
+    await expect(deleteAccount(accA.id, testDb)).rejects.toThrow(/Undo/i);
+    await expect(deleteAccount(hop2.incomingAccount.id, testDb)).rejects.toThrow(/Undo/i);
+    await expect(
+      updateAccount(
+        {
+          id: hop2.incomingAccount.id,
+          remark: 'Bad Cost Tamper',
+          purchaseAmountMinor: 1_000_000,
+          purchasedAt: hop2.incomingAccount.purchasedAt,
+        },
+        testDb,
+      ),
+    ).rejects.toThrow(/cannot be edited directly/i);
+
+    // Notes update preserves financials
+    const updatedMeta = await updateAccountTradeMetadata(
+      { id: hop2.trade.id, notes: 'Clean swap + cash', estimatedIncomingValueMinor: 9_500_000 },
+      testDb,
+    );
+    expect(updatedMeta.notes).toBe('Clean swap + cash');
+    expect((await testDb.accounts.get(hop2.incomingAccount.id))?.estimatedValueMinor).toBe(9_500_000);
+
+    // v4 Backup export/restore roundtrip & v3 downgrade guard
+    const backupV4 = await exportBackupPayload(testDb);
+    expect(backupV4.schemaVersion).toBe(4);
+    expect(backupV4.accountTrades).toHaveLength(2);
+
+    const v3Downgrade = { ...backupV4, schemaVersion: 3 };
+    await expect(importBackupPayload(v3Downgrade, testDb)).rejects.toThrow(/trade-in records/i);
+
+    const restoreDb = new EvannFinanceDB(`EvannRestore_${Math.random().toString(36).slice(2)}`);
+    await restoreDb.open();
+    const restoreCounts = await importBackupPayload(backupV4, restoreDb);
+    expect(restoreCounts.accountTrades).toBe(2);
+    await restoreDb.close();
+    await restoreDb.delete();
+
+    // Undo hop2 safely restores B; then mark B sold cleanly preserving tradeType = 'trade_in'
+    await undoAccountTrade(hop2.trade.id, testDb);
+    const restoredB = await testDb.accounts.get(hop1.incomingAccount.id);
+    expect(restoredB?.status).toBe('unsold');
+    expect(restoredB?.tradeType).toBe('trade_in');
+
+    const soldB = await markAccountSold(
+      { id: hop1.incomingAccount.id, sellingAmountMinor: 15_000_000 },
+      testDb,
+    );
+    expect(soldB.tradeType).toBe('trade_in');
+    await expect(undoAccountTrade(hop1.trade.id, testDb)).rejects.toThrow(/Undo the sale/i);
+  });
+
+  it('syncs offline multi-hop trade chains topologically, reconciles operationId retries, and resolves trade conflicts', async () => {
+    const loan = await createLoan(
+      { lenderName: 'Offline Sync Loan', principalAmountMinor: 10_000_000, borrowedAt: '2026-10-01T10:00:00Z' },
+      testDb,
+    );
+    const accA = await createAccount(
+      {
+        remark: 'Offline Starter',
+        purchaseAmountMinor: 8_000_000,
+        purchasedAt: '2026-10-02T10:00:00Z',
+        fundingSource: 'borrowed',
+        fundingAllocations: [{ loanId: loan.id, amountMinor: 8_000_000 }],
+      },
+      testDb,
+    );
+    const t1 = await executeAccountTrade(
+      {
+        outgoingAccountId: accA.id,
+        incomingRemark: 'Hop 1 Account',
+        tradeMode: 'pay_cash',
+        cashAmountMinor: 2_000_000,
+        extraFundingSource: 'borrowed',
+        extraFundingAllocations: [{ loanId: loan.id, amountMinor: 2_000_000 }],
+        tradedAt: '2026-10-03T10:00:00Z',
+      },
+      testDb,
+    );
+    const t2 = await executeAccountTrade(
+      {
+        outgoingAccountId: t1.incomingAccount.id,
+        incomingRemark: 'Hop 2 Final Account',
+        tradeMode: 'receive_cash',
+        cashAmountMinor: 3_000_000,
+        tradedAt: '2026-10-04T10:00:00Z',
+      },
+      testDb,
+    );
+    await markAccountSold(
+      { id: t2.incomingAccount.id, sellingAmountMinor: 9_000_000, soldAt: '2026-10-05T10:00:00Z' },
+      testDb,
+    );
+
+    // Multi-hop offline create -> trade -> trade -> sell pushes in clean causal order!
+    const { adapter, store, pushOrder } = createMemoryAdapter();
+    const res1 = await runSync('user-trade-sync', adapter, testDb);
+    expect(res1.conflictCount).toBe(0);
+    expect(store.accountTrades).toHaveLength(2);
+    expect(pushOrder.indexOf(`accountBundle:${accA.id}:put:1`)).toBeLessThan(
+      pushOrder.indexOf(`trade:${t1.trade.id}:exec`),
+    );
+    expect(pushOrder.indexOf(`trade:${t1.trade.id}:exec`)).toBeLessThan(
+      pushOrder.indexOf(`trade:${t2.trade.id}:exec`),
+    );
+    expect(store.accounts.find((a) => a.id === t2.incomingAccount.id)?.status).toBe('sold');
+
+    // Simulate operationId retry recovery (remote committed trade, response dropped offline)
+    await undoAccountSale(t2.incomingAccount.id, testDb);
+    await runSync('user-trade-sync', adapter, testDb);
+    const retryOpRes = await executeAccountTrade(
+      {
+        outgoingAccountId: t2.incomingAccount.id,
+        incomingRemark: 'Hop 3 Retry',
+        tradeMode: 'direct_exchange',
+        tradedAt: '2026-10-06T10:00:00Z',
+      },
+      testDb,
+    );
+    let dropOnce = true;
+    const flakyAdapter: RemoteSyncAdapter = {
+      ...adapter,
+      async executeAccountTrade(uid, params) {
+        const committed = await adapter.executeAccountTrade!(uid, params);
+        if (dropOnce) {
+          dropOnce = false;
+          throw new Error('Network connection lost after server commit.');
+        }
+        return committed;
+      },
+    };
+    await expect(runSync('user-trade-sync', flakyAdapter, testDb)).rejects.toThrow(/Network connection lost/i);
+    // Subsequent sync reconciles via operationId without duplicate or error!
+    await runSync('user-trade-sync', adapter, testDb);
+    expect((await testDb.accountTrades.get(retryOpRes.trade.id))?.syncStatus).toBe('synced');
+    expect(store.accountTrades!.filter((t) => !t.deletedAt)).toHaveLength(3);
+
+    // Offline Undo sync releases trade & incoming account cleanly on server
+    await undoAccountTrade(retryOpRes.trade.id, testDb);
+    await runSync('user-trade-sync', adapter, testDb);
+    expect(store.accountTrades!.find((t) => t.id === retryOpRes.trade.id)?.deletedAt).not.toBeNull();
+    expect(store.accounts.find((a) => a.id === t2.incomingAccount.id)?.status).toBe('unsold');
+
+    // Competing trade on two devices produces account_trade SyncConflict & resolves safely with keep_remote
+    await executeAccountTrade(
+      {
+        outgoingAccountId: t2.incomingAccount.id,
+        incomingRemark: 'Offline Competing Account',
+        tradeMode: 'direct_exchange',
+        tradedAt: '2026-10-07T10:00:00Z',
+      },
+      testDb,
+    );
+    store.accounts = store.accounts.map((a) =>
+      a.id === t2.incomingAccount.id
+        ? { ...a, status: 'traded', tradedAt: '2026-10-07T09:00:00Z', version: a.version + 1 }
+        : a,
+    );
+    store.accountTrades!.push({
+      ...retryOpRes.trade,
+      id: 'remote-competing-trade',
+      operationId: 'remote-competing-op',
+      outgoingAccountId: t2.incomingAccount.id,
+      incomingAccountId: 'remote-competing-incoming',
+      deletedAt: null,
+      version: 1,
+    });
+
+    const conflictRes = await runSync('user-trade-sync', adapter, testDb);
+    expect(conflictRes.conflictCount).toBe(1);
+    const conflicts = await testDb.syncConflicts.toArray();
+    expect(conflicts[0].entityType).toBe('account_trade');
+    await expect(
+      resolveSyncConflict(conflicts[0].id, 'keep_local', testDb),
+    ).rejects.toThrow(/Keep Cloud/i);
+    await resolveSyncConflict(conflicts[0].id, 'keep_remote', testDb);
+    expect(await testDb.syncConflicts.count()).toBe(0);
+
+    // Offline trade that is undone BEFORE synchronization creates ZERO orphaned remote trade/trade-in/allocation records
+    const extraLoan = await createLoan(
+      { lenderName: 'Pre-Sync Undo Loan', principalAmountMinor: 4_000_000, borrowedAt: '2026-10-01T10:00:00Z' },
+      testDb,
+    );
+    const offlineOnlyAcc = await createAccount(
+      {
+        remark: 'Pre-Sync Only Undo Test',
+        purchaseAmountMinor: 5_000_000,
+        purchasedAt: '2026-10-01T10:00:00Z',
+      },
+      testDb,
+    );
+    const errTrade = await executeAccountTrade(
+      {
+        outgoingAccountId: offlineOnlyAcc.id,
+        incomingRemark: 'Erroneous Offline Swap',
+        tradeMode: 'pay_cash',
+        cashAmountMinor: 2_000_000,
+        extraFundingSource: 'borrowed',
+        extraFundingAllocations: [{ loanId: extraLoan.id, amountMinor: 2_000_000 }],
+        tradedAt: '2026-10-08T10:00:00Z',
+      },
+      testDb,
+    );
+    await undoAccountTrade(errTrade.trade.id, testDb);
+
+    const beforeSyncRemoteTrades = (store.accountTrades ?? []).length;
+    const beforeSyncRemoteTradeInAccounts = store.accounts.filter((a) => a.tradeType === 'trade_in').length;
+    await runSync('user-trade-sync', adapter, testDb);
+
+    expect((store.accountTrades ?? []).length).toBe(beforeSyncRemoteTrades);
+    expect(store.accounts.filter((a) => a.tradeType === 'trade_in').length).toBe(
+      beforeSyncRemoteTradeInAccounts,
+    );
+    expect(
+      store.accounts.find((a) => a.id === offlineOnlyAcc.id)?.status,
+    ).toBe('unsold');
+    expect(
+      store.accountFundingAllocations.filter((al) => al.tradeId === errTrade.trade.id),
+    ).toHaveLength(0);
+  });
+
+  it('prevents replay of an already-undone remote trade from reactivating locally or remotely and ignores mutable remark edits during retry', async () => {
+    const loan = await createLoan(
+      { lenderName: 'Replay Guard Loan', principalAmountMinor: 5_000_000, borrowedAt: '2026-10-01T10:00:00Z' },
+      testDb,
+    );
+    const starterAcc = await createAccount(
+      {
+        remark: 'Replay Guard Origin',
+        purchaseAmountMinor: 5_000_000,
+        purchasedAt: '2026-10-02T10:00:00Z',
+      },
+      testDb,
+    );
+    const { adapter, store } = createMemoryAdapter();
+    await runSync('user-replay-guard', adapter, testDb);
+
+    // Offline trade where server committed + another device undid it before this device saw the commit ACK
+    const specTrade = await executeAccountTrade(
+      {
+        outgoingAccountId: starterAcc.id,
+        incomingRemark: 'Speculative Trade-In',
+        tradeMode: 'pay_cash',
+        cashAmountMinor: 1_500_000,
+        extraFundingSource: 'borrowed',
+        extraFundingAllocations: [{ loanId: loan.id, amountMinor: 1_500_000 }],
+        tradedAt: '2026-10-05T10:00:00Z',
+      },
+      testDb,
+    );
+
+    // Push once via adapter then immediately undo remotely via adapter to simulate Device B undoing while Device A missed ACK
+    await adapter.executeAccountTrade!('user-replay-guard', {
+      trade: specTrade.trade,
+      outgoingAccount: { ...specTrade.outgoingAccount, status: 'unsold', tradedAt: null, serverVersion: 1 },
+      incomingAccount: specTrade.incomingAccount,
+      extraAllocations: specTrade.allocations,
+    });
+    const remTradeBeforeUndo = store.accountTrades!.find((t) => t.id === specTrade.trade.id)!;
+    const remOutBeforeUndo = store.accounts.find((a) => a.id === starterAcc.id)!;
+    const remInBeforeUndo = store.accounts.find((a) => a.id === specTrade.incomingAccount.id)!;
+    await adapter.undoAccountTrade!('user-replay-guard', {
+      trade: { ...remTradeBeforeUndo, deletedAt: '2026-10-06T10:00:00Z', serverVersion: remTradeBeforeUndo.version },
+      outgoingAccount: { ...remOutBeforeUndo, serverVersion: remOutBeforeUndo.version },
+      incomingAccount: { ...remInBeforeUndo, serverVersion: remInBeforeUndo.version },
+    });
+
+    // Running sync now sees already-undone remote trade -> flags conflict, never calls executeAccountTrade, keeps remote undone!
+    const syncRes = await runSync('user-replay-guard', adapter, testDb);
+    expect(syncRes.conflictCount).toBe(1);
+    expect(store.accountTrades!.find((t) => t.id === specTrade.trade.id)?.deletedAt).not.toBeNull();
+    expect(store.accounts.find((a) => a.id === starterAcc.id)?.status).toBe('unsold');
+
+    const conflicts = await testDb.syncConflicts.toArray();
+    expect(conflicts[0].entityType).toBe('account_trade');
+    await expect(resolveSyncConflict(conflicts[0].id, 'keep_local', testDb)).rejects.toThrow(/cannot be reactivated/i);
+
+    await resolveSyncConflict(conflicts[0].id, 'keep_remote', testDb);
+    expect(await testDb.syncConflicts.count()).toBe(0);
+    expect((await testDb.accounts.get(starterAcc.id))?.status).toBe('unsold');
+    expect(await testDb.accounts.get(specTrade.incomingAccount.id)).toBeUndefined();
+    expect(await testDb.accountFundingAllocations.where('tradeId').equals(specTrade.trade.id).count()).toBe(0);
+
+    // Subsequent sync leaves everything cleanly converged with zero active trades
+    await runSync('user-replay-guard', adapter, testDb);
+    expect((await testDb.accountTrades.toArray()).filter((t) => !t.deletedAt)).toHaveLength(0);
+
+    // Now verify remark/notes edit remotely does NOT break operationId retry reconciliation
+    const secondTrade = await executeAccountTrade(
+      {
+        outgoingAccountId: starterAcc.id,
+        incomingRemark: 'Initial Trade-In Title',
+        tradeMode: 'direct_exchange',
+        notes: 'Initial Notes',
+        tradedAt: '2026-10-08T10:00:00Z',
+      },
+      testDb,
+    );
+    await adapter.executeAccountTrade!('user-replay-guard', {
+      trade: secondTrade.trade,
+      outgoingAccount: { ...secondTrade.outgoingAccount, status: 'unsold', tradedAt: null, serverVersion: 3 },
+      incomingAccount: secondTrade.incomingAccount,
+      extraAllocations: [],
+    });
+    // Mutate incoming remark and trade notes remotely after commit before local ACK
+    store.accounts = store.accounts.map((a) =>
+      a.id === secondTrade.incomingAccount.id
+        ? { ...a, remark: 'Renamed Trade-In Title', version: a.version + 1 }
+        : a,
+    );
+    store.accountTrades = store.accountTrades!.map((t) =>
+      t.id === secondTrade.trade.id
+        ? { ...t, notes: 'Edited Remote Notes', version: t.version + 1 }
+        : t,
+    );
+
+    const retryRecon = await runSync('user-replay-guard', adapter, testDb);
+    expect(retryRecon.conflictCount).toBe(0);
+    expect(store.accountTrades!.filter((t) => !t.deletedAt)).toHaveLength(1);
+    expect((await testDb.accountTrades.get(secondTrade.trade.id))?.syncStatus).toBe('synced');
+    expect((await testDb.accounts.get(secondTrade.incomingAccount.id))?.remark).toBe('Renamed Trade-In Title');
+
+    // Offline undo vs remote sale -> SyncConflict flagged & recovered cleanly via keep_remote
+    await markAccountSold(
+      { id: secondTrade.incomingAccount.id, sellingAmountMinor: 6_500_000, soldAt: '2026-10-09T10:00:00Z' },
+      testDb,
+    );
+    await undoAccountTrade(secondTrade.trade.id, testDb).catch(() => {});
+    // Simulate remote selling incomingAccount while local client had only executed undo locally
+    const curLocalIn = (await testDb.accounts.get(secondTrade.incomingAccount.id))!;
+    await testDb.accounts.put({ ...curLocalIn, status: 'unsold', sellingAmountMinor: null, soldAt: null, syncStatus: 'synced' });
+    store.accounts = store.accounts.map((a) =>
+      a.id === secondTrade.incomingAccount.id
+        ? { ...a, status: 'sold', sellingAmountMinor: 6_500_000, soldAt: '2026-10-09T10:00:00Z', version: a.version + 1 }
+        : a,
+    );
+    await undoAccountTrade(secondTrade.trade.id, testDb);
+    const undoConflictRes = await runSync('user-replay-guard', adapter, testDb);
+    expect(undoConflictRes.conflictCount).toBe(1);
+    await resolveSyncConflict(`account_trade:${secondTrade.trade.id}`, 'keep_remote', testDb);
+    const postResolveSync = await runSync('user-replay-guard', adapter, testDb);
+    expect(postResolveSync.conflictCount).toBe(0);
+    expect((await testDb.accounts.get(starterAcc.id))?.status).toBe('traded');
+    expect((await testDb.accounts.get(secondTrade.incomingAccount.id))?.status).toBe('sold');
   });
 });

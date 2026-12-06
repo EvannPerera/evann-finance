@@ -16,7 +16,11 @@ import {
   updateOtherIncome,
   type FundingAllocationInput,
 } from '../../db/database';
-import { isResoldAccount } from '../../lib/calculations';
+import {
+  isResoldAccount,
+  isTradeInAccount,
+  isTradedAccount,
+} from '../../lib/calculations';
 import { formatCurrency, minorToInputValue, parseCurrencyInput } from '../../lib/currency';
 import { fromLocalDateTimeInputValue, toLocalDateTimeInputValue } from '../../lib/dates';
 import type { FundingSource, LoanRepaymentFundingMode } from '../../types/finance';
@@ -73,7 +77,12 @@ export function QuickForms() {
     setSubmitting(false);
     setShowDateOverride(false);
 
-    if (!modal || modal.type === 'settings') {
+    if (
+      !modal ||
+      modal.type === 'settings' ||
+      modal.type === 'trade_account' ||
+      modal.type === 'trade_history'
+    ) {
       setHasUnsavedChanges(false);
       return;
     }
@@ -223,15 +232,28 @@ export function QuickForms() {
       .filter((opt) => opt.maxAvailableMinor > 0);
   }, [loanSummaries, modal]);
 
-  if (!modal || modal.type === 'settings') {
+  if (
+    !modal ||
+    modal.type === 'settings' ||
+    modal.type === 'trade_account' ||
+    modal.type === 'trade_history'
+  ) {
     return null;
   }
 
   const editingResold =
     modal.type === 'edit_account' && isResoldAccount(modal.account);
+  const editingTradeIn =
+    modal.type === 'edit_account' && isTradeInAccount(modal.account);
+  const editingTraded =
+    modal.type === 'edit_account' && isTradedAccount(modal.account);
   const isResellFlow = modal.type === 'resell_account' || editingResold;
   const isPurchaseFundingFlow =
-    modal.type === 'buy_account' || (modal.type === 'edit_account' && !editingResold);
+    modal.type === 'buy_account' ||
+    (modal.type === 'edit_account' &&
+      !editingResold &&
+      !editingTradeIn &&
+      !editingTraded);
   const isLoanCreateOrEdit = modal.type === 'take_loan' || modal.type === 'edit_loan';
   const isRepayFlow = modal.type === 'repay_loan' || modal.type === 'edit_repayment';
 
@@ -421,15 +443,23 @@ export function QuickForms() {
         });
       } else if (modal.type === 'edit_account') {
         if (!remark.trim()) throw new Error('Remark is required.');
-        const parsedPurchase = parseCurrencyInput(amount);
-        if (!parsedPurchase.ok) throw new Error(parsedPurchase.error);
-        const purchasedIso = fromLocalDateTimeInputValue(dateInput);
-        if (!purchasedIso) {
-          throw new Error(
-            editingResold
-              ? 'Enter a valid date and time.'
-              : 'Enter a valid purchase date and time.',
-          );
+        const lockAcquisition = editingTradeIn || editingTraded;
+
+        let purchaseAmountMinor = modal.account.purchaseAmountMinor;
+        let purchasedIso = modal.account.purchasedAt;
+        if (!lockAcquisition) {
+          const parsedPurchase = parseCurrencyInput(amount);
+          if (!parsedPurchase.ok) throw new Error(parsedPurchase.error);
+          purchaseAmountMinor = parsedPurchase.valueMinor;
+          const iso = fromLocalDateTimeInputValue(dateInput);
+          if (!iso) {
+            throw new Error(
+              editingResold
+                ? 'Enter a valid date and time.'
+                : 'Enter a valid purchase date and time.',
+            );
+          }
+          purchasedIso = iso;
         }
 
         let sellingMinor: number | null = null;
@@ -446,18 +476,17 @@ export function QuickForms() {
           }
         }
 
-        const fundingAllocations = editingResold
-          ? undefined
-          : buildValidatedAllocations();
+        const fundingAllocations =
+          editingResold || lockAcquisition ? undefined : buildValidatedAllocations();
 
         await updateAccount({
           id: modal.account.id,
           remark,
-          purchaseAmountMinor: parsedPurchase.valueMinor,
+          purchaseAmountMinor,
           purchasedAt: purchasedIso,
           sellingAmountMinor: sellingMinor,
           soldAt: soldIso,
-          fundingSource: editingResold ? undefined : fundingSource,
+          fundingSource: editingResold || lockAcquisition ? undefined : fundingSource,
           fundingAllocations,
         });
       } else if (modal.type === 'add_expense') {
@@ -524,7 +553,10 @@ export function QuickForms() {
     }
   };
 
-  const titleMap: Record<Exclude<typeof modal.type, 'settings'>, string> = {
+  const titleMap: Record<
+    Exclude<typeof modal.type, 'settings' | 'trade_account' | 'trade_history'>,
+    string
+  > = {
     buy_account: 'Buy CODM Account',
     resell_account: 'Resell CODM Account',
     take_loan: 'Take Interest-Free Loan',
@@ -1194,7 +1226,8 @@ export function QuickForms() {
                     {modal.account.remark}
                   </p>
                   <p className="tabular-nums mt-1 text-xs text-slate-500 dark:text-slate-400">
-                    Purchase Cost: {formatCurrency(modal.account.purchaseAmountMinor)}
+                    {isTradeInAccount(modal.account) ? 'Carrying Cost' : 'Purchase Cost'}:{' '}
+                    {formatCurrency(modal.account.purchaseAmountMinor)}
                   </p>
                 </div>
               ) : (
@@ -1258,7 +1291,7 @@ export function QuickForms() {
                 </div>
               )}
 
-              {modal.type !== 'sell_account' && (
+              {modal.type !== 'sell_account' && !editingTradeIn && !editingTraded && (
                 <div>
                   <label
                     htmlFor="field-amount"
@@ -1283,6 +1316,19 @@ export function QuickForms() {
                     }}
                     className="tabular-nums min-h-[48px] w-full rounded-2xl border border-slate-300 bg-white px-4 text-base font-semibold text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                   />
+                </div>
+              )}
+
+              {(editingTradeIn || editingTraded) && (
+                <div className="rounded-2xl border border-cyan-500/25 bg-cyan-500/5 p-3 text-xs text-cyan-800 dark:text-cyan-200">
+                  <p className="font-semibold">
+                    {editingTradeIn ? 'Trade-In Account Cost' : 'Traded Account Cost'}:{' '}
+                    {formatCurrency(modal.account.purchaseAmountMinor)}
+                  </p>
+                  <p className="mt-0.5 text-[11px] opacity-80">
+                    Carrying cost, trade date, and loan exposure are controlled by the trade chain
+                    and cannot be edited here.
+                  </p>
                 </div>
               )}
 
@@ -1393,9 +1439,12 @@ export function QuickForms() {
               </button>
             )}
 
-          {showDateOverride && (
+          {showDateOverride &&
+            (modal.type !== 'edit_account' ||
+              (!editingTradeIn && !editingTraded) ||
+              modal.account.status === 'sold') && (
             <div className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-900/60">
-              {modal.type !== 'sell_account' && (
+              {modal.type !== 'sell_account' && !editingTradeIn && !editingTraded && (
                 <div>
                   <label
                     htmlFor="field-date"

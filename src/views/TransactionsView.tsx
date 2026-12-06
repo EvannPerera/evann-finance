@@ -1,8 +1,10 @@
 import { useMemo, useState } from 'react';
 import {
   ArrowDownLeft,
+  ArrowRightLeft,
   ArrowUpRight,
   Edit3,
+  History,
   Landmark,
   Plus,
   Repeat,
@@ -29,6 +31,7 @@ type LedgerFilter = 'all' | 'codm' | 'loans' | 'expense' | 'income';
 export function TransactionsView() {
   const {
     accounts,
+    accountTrades,
     expenses,
     otherIncomes,
     loans,
@@ -51,8 +54,17 @@ export function TransactionsView() {
         loans,
         repayments: loanRepayments,
         allocations: accountFundingAllocations,
+        trades: accountTrades,
       }),
-    [accounts, expenses, otherIncomes, loans, loanRepayments, accountFundingAllocations],
+    [
+      accounts,
+      expenses,
+      otherIncomes,
+      loans,
+      loanRepayments,
+      accountFundingAllocations,
+      accountTrades,
+    ],
   );
 
   const filtered = useMemo(() => {
@@ -67,7 +79,8 @@ export function TransactionsView() {
         filter === 'codm' &&
         tx.kind !== 'account_purchase' &&
         tx.kind !== 'account_sale' &&
-        tx.kind !== 'account_resale'
+        tx.kind !== 'account_resale' &&
+        tx.kind !== 'account_trade'
       ) {
         return false;
       }
@@ -95,9 +108,19 @@ export function TransactionsView() {
     [loanRepayments],
   );
 
+  const tradeById = useMemo(
+    () => new Map(accountTrades.map((t) => [t.id, t])),
+    [accountTrades],
+  );
+
   const handleEdit = (tx: UnifiedTransaction) => {
     setActionError(null);
-    if (tx.kind === 'expense') {
+    if (tx.kind === 'account_trade') {
+      const trade = tradeById.get(tx.sourceId);
+      if (trade) {
+        setModal({ type: 'trade_history', chainId: trade.chainId });
+      }
+    } else if (tx.kind === 'expense') {
       const exp = expenseById.get(tx.sourceId);
       if (exp) setModal({ type: 'edit_expense', expense: exp });
     } else if (tx.kind === 'income') {
@@ -256,11 +279,13 @@ export function TransactionsView() {
                     ? 'CODM Purchase'
                     : tx.kind === 'account_resale'
                       ? 'Resold Account'
-                      : tx.kind === 'loan_received'
-                        ? 'Loan Received (0%)'
-                        : tx.kind === 'loan_repayment'
-                          ? 'Loan Repayment'
-                          : 'CODM Sale';
+                      : tx.kind === 'account_trade'
+                        ? 'Account Trade'
+                        : tx.kind === 'loan_received'
+                          ? 'Loan Received (0%)'
+                          : tx.kind === 'loan_repayment'
+                            ? 'Loan Repayment'
+                            : 'CODM Sale';
 
             return (
               <div
@@ -272,17 +297,21 @@ export function TransactionsView() {
                     className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
                       tx.kind === 'account_resale'
                         ? 'bg-indigo-500/15 text-indigo-500'
-                        : tx.kind === 'loan_received'
-                          ? 'bg-sky-500/15 text-sky-500'
-                          : tx.kind === 'loan_repayment'
-                            ? 'bg-amber-500/15 text-amber-500'
-                            : isInflow
-                              ? 'bg-emerald-500/15 text-emerald-500'
-                              : 'bg-rose-500/15 text-rose-500'
+                        : tx.kind === 'account_trade'
+                          ? 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-400'
+                          : tx.kind === 'loan_received'
+                            ? 'bg-sky-500/15 text-sky-500'
+                            : tx.kind === 'loan_repayment'
+                              ? 'bg-amber-500/15 text-amber-500'
+                              : isInflow
+                                ? 'bg-emerald-500/15 text-emerald-500'
+                                : 'bg-rose-500/15 text-rose-500'
                     }`}
                   >
                     {tx.kind === 'account_resale' ? (
                       <Repeat className="h-4 w-4" />
+                    ) : tx.kind === 'account_trade' ? (
+                      <ArrowRightLeft className="h-4 w-4" />
                     ) : tx.kind === 'loan_received' || tx.kind === 'loan_repayment' ? (
                       <Landmark className="h-4 w-4" />
                     ) : isInflow ? (
@@ -305,14 +334,20 @@ export function TransactionsView() {
                   <div className="text-right">
                     <p
                       className={`tabular-nums text-xs font-bold sm:text-sm ${
-                        isInflow
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : 'text-rose-600 dark:text-rose-400'
+                        tx.kind === 'account_trade' && tx.signedCashFlowMinor === 0
+                          ? 'text-cyan-600 dark:text-cyan-400'
+                          : isInflow
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-rose-600 dark:text-rose-400'
                       }`}
                     >
                       {formatCurrency(tx.signedCashFlowMinor, { showSign: true })}
                     </p>
-                    {tx.kind === 'account_resale' && tx.supplierCostMinor !== undefined ? (
+                    {tx.kind === 'account_trade' ? (
+                      <p className="tabular-nums text-[11px] text-slate-500 dark:text-slate-400">
+                        Cost {formatCurrency(tx.carryingCostAfterMinor ?? 0)}
+                      </p>
+                    ) : tx.kind === 'account_resale' && tx.supplierCostMinor !== undefined ? (
                       <p className="tabular-nums text-[11px] text-slate-500 dark:text-slate-400">
                         Sale {formatCurrency(tx.amountMinor)} · Cost{' '}
                         {formatCurrency(tx.supplierCostMinor)}
@@ -334,20 +369,30 @@ export function TransactionsView() {
 
                   <button
                     type="button"
-                    aria-label={`Edit ${tx.remark}`}
+                    aria-label={
+                      tx.kind === 'account_trade'
+                        ? `Inspect ${tx.remark}`
+                        : `Edit ${tx.remark}`
+                    }
                     onClick={() => handleEdit(tx)}
                     className="flex h-9 w-9 items-center justify-center rounded-xl text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
                   >
-                    <Edit3 className="h-4 w-4" />
+                    {tx.kind === 'account_trade' ? (
+                      <History className="h-4 w-4 text-cyan-500" />
+                    ) : (
+                      <Edit3 className="h-4 w-4" />
+                    )}
                   </button>
-                  <button
-                    type="button"
-                    aria-label={`Delete ${tx.remark}`}
-                    onClick={() => setPendingDelete(tx)}
-                    className="flex h-9 w-9 items-center justify-center rounded-xl text-rose-500 transition hover:bg-rose-500/10"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
+                  {tx.kind !== 'account_trade' && (
+                    <button
+                      type="button"
+                      aria-label={`Delete ${tx.remark}`}
+                      onClick={() => setPendingDelete(tx)}
+                      className="flex h-9 w-9 items-center justify-center rounded-xl text-rose-500 transition hover:bg-rose-500/10"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  )}
                 </div>
               </div>
             );

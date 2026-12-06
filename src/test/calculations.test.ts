@@ -1,15 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildLoanSummaries,
+  buildTradeChainSummary,
   buildUnifiedTransactions,
   calculateMonthlyComparison,
   calculateMonthlySummary,
   calculateYearlySummary,
+  canTradeAccount,
+  computeTradeFinancials,
   getAccountFundingBreakdown,
   getAccountProfitMinor,
+  isTradeInAccount,
+  isTradedAccount,
 } from '../lib/calculations';
 import type {
   AccountFundingAllocation,
+  AccountTrade,
   CodmAccount,
   Expense,
   Loan,
@@ -610,5 +616,365 @@ describe('financial calculation engine', () => {
     expect(augSummary.loanRepaymentsMinor).toBe(10_000_000);
     expect(augSummary.loanRepaymentsFromUnusedMinor).toBe(3_000_000);
     expect(augSummary.loanRepaymentsFromOtherMinor).toBe(7_000_000);
+  });
+
+  it('implements v1.0.4 trade-in Examples A through F with exact carrying cost, realized profit, Personal-First recovery, and cross-month reports', () => {
+    const baseMeta = {
+      createdAt: makeLocalIso(2026, 9, 1),
+      updatedAt: makeLocalIso(2026, 9, 1),
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'pending' as const,
+      lastSyncedAt: null,
+      serverVersion: null,
+    };
+
+    // Example A: Buy A (100k), trade A -> B + 40k cash, sell B (90k) -> B cost 60k, profit +30k
+    const fA = computeTradeFinancials({
+      outgoingCarryingCostMinor: 10_000_000,
+      outgoingBorrowedMinor: 0,
+      cashReceivedMinor: 4_000_000,
+      cashPaidMinor: 0,
+      extraBorrowedMinor: 0,
+    });
+    expect(fA.incomingCarryingCostMinor).toBe(6_000_000);
+    expect(fA.realizedProfitMinor).toBe(0);
+    expect(fA.nextPersonalMinor).toBe(6_000_000);
+    expect(fA.nextBorrowedMinor).toBe(0);
+
+    // Example B: Buy A (100k), trade A -> B + 130k cash -> B cost 0, realized +30k; trade B -> C + 25k -> C cost 0, realized +25k
+    const fB1 = computeTradeFinancials({
+      outgoingCarryingCostMinor: 10_000_000,
+      outgoingBorrowedMinor: 0,
+      cashReceivedMinor: 13_000_000,
+      cashPaidMinor: 0,
+      extraBorrowedMinor: 0,
+    });
+    expect(fB1.incomingCarryingCostMinor).toBe(0);
+    expect(fB1.realizedProfitMinor).toBe(3_000_000);
+    const fB2 = computeTradeFinancials({
+      outgoingCarryingCostMinor: fB1.incomingCarryingCostMinor,
+      outgoingBorrowedMinor: fB1.nextBorrowedMinor,
+      cashReceivedMinor: 2_500_000,
+      cashPaidMinor: 0,
+      extraBorrowedMinor: 0,
+    });
+    expect(fB2.incomingCarryingCostMinor).toBe(0);
+    expect(fB2.realizedProfitMinor).toBe(2_500_000);
+
+    // Example C: Buy A (100k), trade A -> B + extra paid 50k -> B cost 150k, sell B (180k) -> +30k profit
+    const fC = computeTradeFinancials({
+      outgoingCarryingCostMinor: 10_000_000,
+      outgoingBorrowedMinor: 0,
+      cashReceivedMinor: 0,
+      cashPaidMinor: 5_000_000,
+      extraBorrowedMinor: 0,
+    });
+    expect(fC.incomingCarryingCostMinor).toBe(15_000_000);
+    expect(fC.realizedProfitMinor).toBe(0);
+
+    // Example E: 100k fully borrowed L1 -> B + 40k cash => B carries 60k borrowed, 0 personal
+    const fE = computeTradeFinancials({
+      outgoingCarryingCostMinor: 10_000_000,
+      outgoingBorrowedMinor: 10_000_000,
+      cashReceivedMinor: 4_000_000,
+      cashPaidMinor: 0,
+      extraBorrowedMinor: 0,
+    });
+    expect(fE.incomingCarryingCostMinor).toBe(6_000_000);
+    expect(fE.nextBorrowedMinor).toBe(6_000_000);
+    expect(fE.nextFundingSource).toBe('borrowed');
+
+    // Example F: 100k mixed (40k personal + 60k L1) -> B + 20k extra L2 borrowed => B cost 120k (40k personal + 80k borrowed)
+    // Next: trade B -> C + 50k cash received => Personal-First recovers 40k personal first, then 10k borrowed -> C cost 70k (100% borrowed)
+    const fF1 = computeTradeFinancials({
+      outgoingCarryingCostMinor: 10_000_000,
+      outgoingBorrowedMinor: 6_000_000,
+      cashReceivedMinor: 0,
+      cashPaidMinor: 2_000_000,
+      extraBorrowedMinor: 2_000_000,
+    });
+    expect(fF1.incomingCarryingCostMinor).toBe(12_000_000);
+    expect(fF1.nextPersonalMinor).toBe(4_000_000);
+    expect(fF1.nextBorrowedMinor).toBe(8_000_000);
+    expect(fF1.nextFundingSource).toBe('mixed');
+
+    const fF2 = computeTradeFinancials({
+      outgoingCarryingCostMinor: fF1.incomingCarryingCostMinor,
+      outgoingBorrowedMinor: fF1.nextBorrowedMinor,
+      cashReceivedMinor: 5_000_000,
+      cashPaidMinor: 0,
+      extraBorrowedMinor: 0,
+    });
+    expect(fF2.incomingCarryingCostMinor).toBe(7_000_000);
+    expect(fF2.nextPersonalMinor).toBe(0);
+    expect(fF2.nextBorrowedMinor).toBe(7_000_000);
+    expect(fF2.nextFundingSource).toBe('borrowed');
+    expect(fF2.realizedProfitMinor).toBe(0);
+
+    // Build full Example D 3-hop chain across Sep/Oct + final sale in Oct:
+    // Buy A (100k, Sep 2) -> Swap A->B (0, Sep 10) -> B->C (+20k, Oct 1) -> C->D (-30k extra paid, Oct 5) -> Sell D (140k, Oct 20)
+    const chainId = 'chain-d';
+    const accA: CodmAccount = makeAccount({
+      id: 'acc-a',
+      remark: 'Account A',
+      purchaseAmountMinor: 10_000_000,
+      purchasedAt: makeLocalIso(2026, 9, 2),
+      status: 'traded',
+      tradedAt: makeLocalIso(2026, 9, 10),
+      tradeChainId: chainId,
+    });
+    const accB: CodmAccount = makeAccount({
+      id: 'acc-b',
+      tradeType: 'trade_in',
+      remark: 'Account B',
+      purchaseAmountMinor: 10_000_000,
+      purchasedAt: makeLocalIso(2026, 9, 10),
+      status: 'traded',
+      tradedAt: makeLocalIso(2026, 10, 1),
+      tradeChainId: chainId,
+      sourceTradeId: 'tr-1',
+    });
+    const accC: CodmAccount = makeAccount({
+      id: 'acc-c',
+      tradeType: 'trade_in',
+      remark: 'Account C',
+      purchaseAmountMinor: 8_000_000,
+      purchasedAt: makeLocalIso(2026, 10, 1),
+      status: 'traded',
+      tradedAt: makeLocalIso(2026, 10, 5),
+      tradeChainId: chainId,
+      sourceTradeId: 'tr-2',
+    });
+    const accD: CodmAccount = makeAccount({
+      id: 'acc-d',
+      tradeType: 'trade_in',
+      remark: 'Account D',
+      purchaseAmountMinor: 11_000_000,
+      purchasedAt: makeLocalIso(2026, 10, 5),
+      status: 'sold',
+      sellingAmountMinor: 14_000_000,
+      soldAt: makeLocalIso(2026, 10, 20),
+      tradeChainId: chainId,
+      sourceTradeId: 'tr-3',
+    });
+
+    expect(isTradedAccount(accA)).toBe(true);
+    expect(isTradeInAccount(accB)).toBe(true);
+    expect(canTradeAccount(accD)).toBe(false);
+    expect(canTradeAccount(makeAccount({ id: 'unsold', status: 'unsold' }))).toBe(true);
+
+    const trades: AccountTrade[] = [
+      {
+        ...baseMeta,
+        id: 'tr-1',
+        chainId,
+        operationId: 'op-1',
+        outgoingAccountId: 'acc-a',
+        incomingAccountId: 'acc-b',
+        tradeMode: 'direct_exchange',
+        outgoingCarryingCostMinor: 10_000_000,
+        cashReceivedMinor: 0,
+        cashPaidMinor: 0,
+        incomingCarryingCostMinor: 10_000_000,
+        realizedProfitMinor: 0,
+        extraFundingSource: 'personal',
+        estimatedIncomingValueMinor: null,
+        notes: 'Swap',
+        tradedAt: makeLocalIso(2026, 9, 10),
+      },
+      {
+        ...baseMeta,
+        id: 'tr-2',
+        chainId,
+        operationId: 'op-2',
+        outgoingAccountId: 'acc-b',
+        incomingAccountId: 'acc-c',
+        tradeMode: 'receive_cash',
+        outgoingCarryingCostMinor: 10_000_000,
+        cashReceivedMinor: 2_000_000,
+        cashPaidMinor: 0,
+        incomingCarryingCostMinor: 8_000_000,
+        realizedProfitMinor: 0,
+        extraFundingSource: 'personal',
+        estimatedIncomingValueMinor: null,
+        notes: '+20k',
+        tradedAt: makeLocalIso(2026, 10, 1),
+      },
+      {
+        ...baseMeta,
+        id: 'tr-3',
+        chainId,
+        operationId: 'op-3',
+        outgoingAccountId: 'acc-c',
+        incomingAccountId: 'acc-d',
+        tradeMode: 'pay_cash',
+        outgoingCarryingCostMinor: 8_000_000,
+        cashReceivedMinor: 0,
+        cashPaidMinor: 3_000_000,
+        incomingCarryingCostMinor: 11_000_000,
+        realizedProfitMinor: 0,
+        extraFundingSource: 'personal',
+        estimatedIncomingValueMinor: null,
+        notes: '-30k',
+        tradedAt: makeLocalIso(2026, 10, 5),
+      },
+    ];
+
+    const chainSummary = buildTradeChainSummary(
+      chainId,
+      [accA, accB, accC, accD],
+      trades,
+      [],
+      [],
+    );
+    expect(chainSummary).not.toBeNull();
+    expect(chainSummary?.steps).toHaveLength(3);
+    expect(chainSummary?.totalCashInvestedMinor).toBe(13_000_000);
+    expect(chainSummary?.finalSaleProfitMinor).toBe(3_000_000);
+    expect(chainSummary?.cumulativeRealizedProfitMinor).toBe(3_000_000);
+
+    // Cross-month inventory & cashflow check:
+    // End of Sep: Acc A is traded, Acc B is unsold with 100k carrying cost
+    const sep = calculateMonthlySummary([accA, accB, accC, accD], [], [], 2026, 9, { trades });
+    expect(sep.unsoldInventoryCount).toBe(1);
+    expect(sep.unsoldInventoryValueMinor).toBe(10_000_000);
+    expect(sep.cashFlowMinor).toBe(-10_000_000);
+
+    // End of Oct: Acc D sold for 140k (+30k vs 110k carrying cost), extra cash paid 30k, cash received 20k -> Oct cashflow = +140k + 20k - 30k = +130k
+    const oct = calculateMonthlySummary([accA, accB, accC, accD], [], [], 2026, 10, { trades });
+    expect(oct.unsoldInventoryCount).toBe(0);
+    expect(oct.tradeCount).toBe(2);
+    expect(oct.tradeCashReceivedMinor).toBe(2_000_000);
+    expect(oct.tradeCashPaidMinor).toBe(3_000_000);
+    expect(oct.tradeInSaleProfitMinor).toBe(3_000_000);
+    expect(oct.codmProfitMinor).toBe(3_000_000);
+    expect(oct.cashFlowMinor).toBe(13_000_000);
+
+    // Yearly check: -100k - 30k + 20k + 140k = +30k profit and +30k cash flow (zero double counting)
+    const yr = calculateYearlySummary([accA, accB, accC, accD], [], [], 2026, { trades });
+    expect(yr.codmProfitMinor).toBe(3_000_000);
+    expect(yr.cashFlowMinor).toBe(3_000_000);
+
+    // Unified transactions emits 1 purchase (Acc A), 3 trades, and 1 sale (Acc D) — NO fake duplicate purchases for B, C, D!
+    const txs = buildUnifiedTransactions([accA, accB, accC, accD], [], [], { trades });
+    expect(txs.filter((t) => t.kind === 'account_purchase')).toHaveLength(1);
+    expect(txs.filter((t) => t.kind === 'account_trade')).toHaveLength(3);
+    expect(txs.filter((t) => t.kind === 'account_sale')).toHaveLength(1);
+  });
+
+  it('completely reverses trade cash, profit, loan exposure, and cross-month reports when an erroneous trade is undone', () => {
+    const nowIso = makeLocalIso(2026, 11, 1);
+    const loan: Loan = {
+      id: 'rev-loan',
+      lenderName: 'Reversal Lender',
+      principalAmountMinor: 5_000_000,
+      remark: '',
+      borrowedAt: makeLocalIso(2026, 9, 1),
+      dueDate: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
+      serverVersion: null,
+    };
+
+    const accA: CodmAccount = makeAccount({
+      id: 'rev-a',
+      remark: 'Erroneously Traded Account',
+      purchaseAmountMinor: 10_000_000,
+      purchasedAt: makeLocalIso(2026, 9, 5),
+      status: 'traded',
+      tradedAt: makeLocalIso(2026, 10, 10),
+      tradeChainId: 'rev-chain',
+    });
+    const accB: CodmAccount = makeAccount({
+      id: 'rev-b',
+      tradeType: 'trade_in',
+      fundingSource: 'mixed',
+      remark: 'Reversed Incoming',
+      purchaseAmountMinor: 12_000_000,
+      purchasedAt: makeLocalIso(2026, 10, 10),
+      status: 'unsold',
+      tradeChainId: 'rev-chain',
+      sourceTradeId: 'rev-t1',
+      carryingBorrowedMinor: 2_000_000,
+    });
+    const trade: AccountTrade = {
+      id: 'rev-t1',
+      chainId: 'rev-chain',
+      operationId: 'rev-op1',
+      outgoingAccountId: 'rev-a',
+      incomingAccountId: 'rev-b',
+      tradeMode: 'pay_cash',
+      outgoingCarryingCostMinor: 10_000_000,
+      cashReceivedMinor: 0,
+      cashPaidMinor: 2_000_000,
+      incomingCarryingCostMinor: 12_000_000,
+      realizedProfitMinor: 0,
+      extraFundingSource: 'borrowed',
+      estimatedIncomingValueMinor: null,
+      notes: '',
+      tradedAt: makeLocalIso(2026, 10, 10),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
+      serverVersion: null,
+    };
+    const extraAlloc: AccountFundingAllocation = {
+      id: 'rev-alloc',
+      accountId: 'rev-b',
+      loanId: 'rev-loan',
+      tradeId: 'rev-t1',
+      amountMinor: 2_000_000,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
+      serverVersion: null,
+    };
+
+    // Before Undo (in October): 1 trade, 2M extra paid via loan, 12M carrying cost in unsold inventory
+    const octBefore = calculateMonthlySummary([accA, accB], [], [], 2026, 10, {
+      loans: [loan],
+      repayments: [],
+      allocations: [extraAlloc],
+      trades: [trade],
+    });
+    expect(octBefore.tradeCount).toBe(1);
+    expect(octBefore.tradeCashPaidMinor).toBe(2_000_000);
+    expect(octBefore.unsoldInventoryValueMinor).toBe(12_000_000);
+    expect(octBefore.unsoldBorrowedCapitalMinor).toBe(2_000_000);
+
+    // After Undo in November: soft-deleted trade + incoming + extra alloc, accA restored to unsold
+    const undoneAt = makeLocalIso(2026, 11, 2);
+    const accARestored: CodmAccount = { ...accA, status: 'unsold', tradedAt: null, tradeChainId: null };
+    const accBDeleted: CodmAccount = { ...accB, deletedAt: undoneAt };
+    const tradeDeleted: AccountTrade = { ...trade, deletedAt: undoneAt };
+    const allocDeleted: AccountFundingAllocation = { ...extraAlloc, deletedAt: undoneAt };
+
+    const octAfter = calculateMonthlySummary([accARestored, accBDeleted], [], [], 2026, 10, {
+      loans: [loan],
+      repayments: [],
+      allocations: [allocDeleted],
+      trades: [tradeDeleted],
+    });
+    expect(octAfter.tradeCount).toBe(0);
+    expect(octAfter.tradeCashPaidMinor).toBe(0);
+    expect(octAfter.unsoldInventoryCount).toBe(1);
+    expect(octAfter.unsoldInventoryValueMinor).toBe(10_000_000);
+    expect(octAfter.unsoldBorrowedCapitalMinor).toBe(0);
+    expect(octAfter.unsoldPersonalCapitalMinor).toBe(10_000_000);
+
+    const loanSummary = buildLoanSummaries([loan], [], [allocDeleted], [accARestored, accBDeleted])[0];
+    expect(loanSummary.allocatedMinor).toBe(0);
+    expect(loanSummary.availableMinor).toBe(5_000_000);
   });
 });

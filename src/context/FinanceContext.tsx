@@ -23,6 +23,7 @@ import { getSupabaseClient, isSupabaseConfigured } from '../lib/supabase';
 import { createSupabaseSyncAdapter, runSync, type SyncRunResult } from '../lib/sync';
 import type {
   AccountFundingAllocation,
+  AccountTrade,
   CodmAccount,
   Expense,
   Loan,
@@ -34,7 +35,7 @@ import type {
   ThemeMode,
 } from '../types/finance';
 
-export type AccountsFilter = 'all' | 'unsold' | 'sold' | 'resold';
+export type AccountsFilter = 'all' | 'unsold' | 'sold' | 'resold' | 'trade_in' | 'traded';
 
 export type ModalState =
   | null
@@ -45,6 +46,8 @@ export type ModalState =
   | { type: 'add_expense' }
   | { type: 'add_income' }
   | { type: 'sell_account'; account: CodmAccount }
+  | { type: 'trade_account'; account: CodmAccount }
+  | { type: 'trade_history'; chainId: string; accountId?: string }
   | { type: 'edit_account'; account: CodmAccount }
   | { type: 'edit_expense'; expense: Expense }
   | { type: 'edit_income'; income: OtherIncome }
@@ -55,6 +58,7 @@ export type ModalState =
 interface FinanceContextValue {
   activeDb: EvannFinanceDB;
   accounts: CodmAccount[];
+  accountTrades: AccountTrade[];
   expenses: Expense[];
   otherIncomes: OtherIncome[];
   loans: Loan[];
@@ -152,6 +156,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     [activeDb],
     [],
   );
+  const rawAccountTrades = useLiveQuery(
+    () => activeDb.accountTrades.toArray(),
+    [activeDb],
+    [],
+  );
   const syncConflicts = useLiveQuery(
     () => activeDb.syncConflicts.toArray(),
     [activeDb],
@@ -166,9 +175,18 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           ...a,
           tradeType: a.tradeType ?? 'purchased',
           fundingSource: a.fundingSource ?? 'personal',
+          carryingBorrowedMinor: a.carryingBorrowedMinor ?? 0,
         }))
         .sort((a, b) => new Date(b.purchasedAt).getTime() - new Date(a.purchasedAt).getTime()),
     [rawAccounts],
+  );
+
+  const accountTrades = useMemo(
+    () =>
+      rawAccountTrades
+        .filter((t) => !t.deletedAt)
+        .sort((a, b) => new Date(b.tradedAt).getTime() - new Date(a.tradedAt).getTime()),
+    [rawAccountTrades],
   );
 
   const expenses = useMemo(
@@ -221,6 +239,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       ...rawLoans,
       ...rawLoanRepayments,
       ...rawAllocations,
+      ...rawAccountTrades,
     ];
     let count = 0;
     let versionSum = 0;
@@ -238,6 +257,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     rawLoans,
     rawLoanRepayments,
     rawAllocations,
+    rawAccountTrades,
   ]);
 
   useEffect(() => {
@@ -405,18 +425,19 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     let hasUnsyncedData = pendingSyncCount > 0 || syncConflicts.length > 0;
     if (prevUserId && !hasUnsyncedData) {
       const userDb = getDatabaseForUser(prevUserId);
-      const [accs, exps, incs, lns, reps, allocs, conflictsCount] = await Promise.all([
+      const [accs, exps, incs, lns, reps, allocs, trds, conflictsCount] = await Promise.all([
         userDb.accounts.toArray(),
         userDb.expenses.toArray(),
         userDb.otherIncomes.toArray(),
         userDb.loans.toArray(),
         userDb.loanRepayments.toArray(),
         userDb.accountFundingAllocations.toArray(),
+        userDb.accountTrades.toArray(),
         userDb.syncConflicts.count(),
       ]);
       hasUnsyncedData =
         conflictsCount > 0 ||
-        [...accs, ...exps, ...incs, ...lns, ...reps, ...allocs].some(
+        [...accs, ...exps, ...incs, ...lns, ...reps, ...allocs, ...trds].some(
           (r) => r.syncStatus !== 'synced',
         );
     }
@@ -433,6 +454,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const value: FinanceContextValue = {
     activeDb,
     accounts,
+    accountTrades,
     expenses,
     otherIncomes,
     loans,

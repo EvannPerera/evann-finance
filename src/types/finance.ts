@@ -1,8 +1,10 @@
 export type SyncStatus = 'pending' | 'synced' | 'conflict';
 
-export type AccountStatus = 'unsold' | 'sold';
+export type AccountStatus = 'unsold' | 'sold' | 'traded';
 
-export type AccountTradeType = 'purchased' | 'resold';
+export type AccountTradeType = 'purchased' | 'resold' | 'trade_in';
+
+export type TradeCashMode = 'receive_cash' | 'pay_cash' | 'direct_exchange';
 
 export type FundingSource = 'personal' | 'borrowed' | 'mixed';
 
@@ -14,7 +16,8 @@ export type EntityType =
   | 'income'
   | 'loan'
   | 'loan_repayment'
-  | 'account_funding_allocation';
+  | 'account_funding_allocation'
+  | 'account_trade';
 
 export interface BaseRecord {
   id: string;
@@ -31,11 +34,18 @@ export interface CodmAccount extends BaseRecord {
   tradeType: AccountTradeType;
   fundingSource: FundingSource;
   remark: string;
-  purchaseAmountMinor: number; // Purchase cost for 'purchased', Supplier cost for 'resold'
+  /** Purchase cost for 'purchased', supplier cost for 'resold', carrying cost for 'trade_in' (can be 0). */
+  purchaseAmountMinor: number;
   purchasedAt: string;
   status: AccountStatus;
   sellingAmountMinor: number | null;
   soldAt: string | null;
+  tradedAt?: string | null;
+  tradeChainId?: string | null;
+  sourceTradeId?: string | null;
+  estimatedValueMinor?: number | null;
+  /** Remaining borrowed capital exposure embedded in this account's current carrying cost. */
+  carryingBorrowedMinor?: number;
 }
 
 export interface Expense extends BaseRecord {
@@ -72,7 +82,25 @@ export interface LoanRepayment extends BaseRecord {
 export interface AccountFundingAllocation extends BaseRecord {
   accountId: string;
   loanId: string;
+  tradeId?: string | null;
   amountMinor: number;
+}
+
+export interface AccountTrade extends BaseRecord {
+  chainId: string;
+  operationId: string;
+  outgoingAccountId: string;
+  incomingAccountId: string;
+  tradeMode: TradeCashMode;
+  outgoingCarryingCostMinor: number;
+  cashReceivedMinor: number;
+  cashPaidMinor: number;
+  incomingCarryingCostMinor: number;
+  realizedProfitMinor: number;
+  extraFundingSource: FundingSource;
+  estimatedIncomingValueMinor: number | null;
+  notes: string;
+  tradedAt: string;
 }
 
 export type SyncEntityRecord =
@@ -81,7 +109,8 @@ export type SyncEntityRecord =
   | OtherIncome
   | Loan
   | LoanRepayment
-  | AccountFundingAllocation;
+  | AccountFundingAllocation
+  | AccountTrade;
 
 export interface SyncConflict {
   id: string; // `${entityType}:${entityId}`
@@ -111,11 +140,20 @@ export interface PeriodSummary {
   purchasedCount: number;
   resoldSupplierCostMinor: number; // Supplier payments for resold accounts (cash outflow, not personal investment)
   resoldCount: number;
-  salesRevenueMinor: number; // Combined sales revenue (purchased sales + reselling sales)
+  tradeCount: number;
+  tradeCashReceivedMinor: number;
+  tradeCashPaidMinor: number;
+  tradePersonalPaidMinor: number;
+  tradeBorrowedPaidMinor: number;
+  tradeRealizedProfitMinor: number;
+  tradeInSaleProfitMinor: number;
+  tradeInUnsoldCount: number;
+  tradeInUnsoldCarryingCostMinor: number;
+  salesRevenueMinor: number; // Combined sales revenue (purchased sales + reselling sales + trade-in sales)
   soldCount: number; // Combined sold + resold count
   purchasedCodmProfitMinor: number;
   resoldCodmProfitMinor: number;
-  codmProfitMinor: number; // Combined realized CODM profit
+  codmProfitMinor: number; // Combined realized CODM profit (purchased + resold + immediate trade + trade-in sales)
   otherIncomeMinor: number;
   otherIncomeCount: number;
   expensesMinor: number;
@@ -157,6 +195,7 @@ export type UnifiedTransactionKind =
   | 'account_purchase'
   | 'account_sale'
   | 'account_resale'
+  | 'account_trade'
   | 'loan_received'
   | 'loan_repayment'
   | 'expense'
@@ -172,6 +211,10 @@ export interface UnifiedTransaction {
   supplierCostMinor?: number;
   borrowedMinor?: number;
   personalMinor?: number;
+  cashReceivedMinor?: number;
+  cashPaidMinor?: number;
+  carryingCostAfterMinor?: number;
+  tradeChainId?: string;
   unusedBorrowedRepaidMinor?: number;
   otherFundsRepaidMinor?: number;
   signedCashFlowMinor: number;
@@ -196,7 +239,7 @@ export interface LoanSummary {
 
 export interface BackupPayload {
   app: 'EvannFinance';
-  schemaVersion: 1 | 2 | 3;
+  schemaVersion: 1 | 2 | 3 | 4;
   exportedAt: string;
   currency: 'LKR';
   accounts: CodmAccount[];
@@ -205,4 +248,5 @@ export interface BackupPayload {
   loans?: Loan[];
   loanRepayments?: LoanRepayment[];
   accountFundingAllocations?: AccountFundingAllocation[];
+  accountTrades?: AccountTrade[];
 }

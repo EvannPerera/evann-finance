@@ -13,6 +13,7 @@ import { formatMonthYear, formatShortMonth, getPreviousMonth } from '../lib/date
 export function ReportsView() {
   const {
     accounts,
+    accountTrades,
     expenses,
     otherIncomes,
     loans,
@@ -30,8 +31,9 @@ export function ReportsView() {
       loans,
       repayments: loanRepayments,
       allocations: accountFundingAllocations,
+      trades: accountTrades,
     }),
-    [loans, loanRepayments, accountFundingAllocations],
+    [loans, loanRepayments, accountFundingAllocations, accountTrades],
   );
 
   const summary = useMemo(
@@ -170,6 +172,20 @@ export function ReportsView() {
               {formatCurrency(summary.resoldSupplierCostMinor)} ({summary.resoldCount})
             </dd>
           </div>
+          {summary.tradeCount > 0 && (
+            <div className="flex items-center justify-between gap-3">
+              <dt className="min-w-0 text-slate-600 dark:text-slate-300">
+                Account Trades ({summary.tradeCount})
+                <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                  +{formatCurrency(summary.tradeCashReceivedMinor)} cash ·{' '}
+                  -{formatCurrency(summary.tradeCashPaidMinor)} extra paid
+                </span>
+              </dt>
+              <dd className="tabular-nums shrink-0 text-right font-semibold text-cyan-600 dark:text-cyan-400">
+                {formatCurrency(summary.tradeRealizedProfitMinor, { showSign: true })}
+              </dd>
+            </div>
+          )}
           <div className="flex items-center justify-between gap-3">
             <dt className="min-w-0 text-slate-600 dark:text-slate-300">CODM Sales Revenue</dt>
             <dd className="tabular-nums shrink-0 text-right font-semibold text-emerald-600 dark:text-emerald-400">

@@ -2,6 +2,27 @@
 
 All notable changes to **Évann Finance** are documented in this file.
 
+## [1.0.4] - 2026-12-07
+
+### Added
+- **Account Trade-In Management**: Full multi-step CODM account trading lifecycle supporting:
+  - **Receive Cash**: Trade an owned account for another account plus cash received.
+  - **Pay Cash**: Trade an owned account plus additional cash paid (funded via Personal Cash, Active Borrowed Loans, or Mixed capital) for another account.
+  - **Direct Exchange**: Account-for-account swap with zero cash exchanged.
+  - **Multi-Step Trading Chains**: Consecutive trades involving previously received trade-in accounts, eventual cash resale of any owned trade-in account, and persistent `trade_chain_id` / `source_trade_id` lineage.
+- **Trade History & UI Controls**: Added `Trade Account` action modal, `Trade-In` and `Traded` account badges, expandable **Trade History** chain viewer, optional estimated resale value tracking, and inline trade metadata editing (with immediate and final realized profit, carrying cost, and cash-flow breakdowns in Accounts and Financial Reports).
+- **Undo Last Trade**: Safely reverses only the latest active trade on an inventory branch while strictly blocking intermediate trade reversals unless subsequent trades/sales are undone first; supports offline undo with clean rollback of cash flows, carrying cost, realized profit, and funding allocations.
+- **Financial & Funding Integrity**:
+  - **Cash-Recovery Carrying Cost Model**: Reduces inventory carrying cost by cash received (recognizing immediate realized profit once carrying cost reaches zero) and increases carrying cost by additional cash paid.
+  - **Personal-First Cost Recovery**: Cash recovered during trades pays down personal exposure before releasing borrowed loan allocations, with exact loan-balance and allocation conservation.
+- **Database Migration & Sync RPCs (`006_add_account_trades.sql`)**:
+  - Added `public.account_trades`, extended `codm_accounts` (`trade_type`, `traded_at`, `trade_chain_id`, `source_trade_id`, `estimated_value_minor`, `carrying_borrowed_minor`) and `account_funding_allocations` (`trade_id`), and bumped client storage to Dexie v5 (`schemaVersion: 4` backups).
+  - Added atomic RPCs `sync_execute_account_trade`, `sync_undo_account_trade`, and `sync_update_account_trade_metadata`, upgraded `sync_account_with_allocations` with legacy stale-client guards, and enforced server-generated canonical `v4:` write tokens, unique root chain validation, immutable operation payload replay verification, and concurrency conflict protection.
+
+### Changed
+- **Offline Sync & Conflict Resolution**: Added transactional `account_trades` push/pull sync, uncertain network timeout/drop reconciliation via deterministic operation IDs, and `keep_remote` atomic restoration for offline-undo conflicts.
+- **Backward Compatibility**: Preserved all existing purchased, resold, loan-funded, expense, income, and repayment records and existing v1.0.3 client workflows.
+
 ## [1.0.3] - 2026-12-06
 
 ### Added

@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import {
   ArrowDownLeft,
+  ArrowRightLeft,
   ArrowUpRight,
   Coins,
   Gamepad2,
@@ -18,6 +19,7 @@ import {
   buildUnifiedTransactions,
   calculateMonthlyComparison,
   calculateMonthlySummary,
+  canTradeAccount,
 } from '../lib/calculations';
 import { formatCurrency } from '../lib/currency';
 import { formatLocalDateTime, formatMonthYear } from '../lib/dates';
@@ -25,6 +27,7 @@ import { formatLocalDateTime, formatMonthYear } from '../lib/dates';
 export function HomeView() {
   const {
     accounts,
+    accountTrades,
     expenses,
     otherIncomes,
     loans,
@@ -34,6 +37,7 @@ export function HomeView() {
     selectedMonth,
     setModal,
     setActiveTab,
+    setAccountsFilter,
     openUnsoldAccounts,
     openLoansTab,
   } = useFinance();
@@ -43,8 +47,9 @@ export function HomeView() {
       loans,
       repayments: loanRepayments,
       allocations: accountFundingAllocations,
+      trades: accountTrades,
     }),
-    [loans, loanRepayments, accountFundingAllocations],
+    [loans, loanRepayments, accountFundingAllocations, accountTrades],
   );
 
   const summary = useMemo(
@@ -96,7 +101,23 @@ export function HomeView() {
     [loanRepayments],
   );
 
+  const tradeById = useMemo(
+    () => new Map(accountTrades.map((t) => [t.id, t])),
+    [accountTrades],
+  );
+  const tradableAccounts = useMemo(
+    () => accounts.filter((a) => canTradeAccount(a)),
+    [accounts],
+  );
+
   const handleOpenTransaction = (kind: string, sourceId: string) => {
+    if (kind === 'account_trade') {
+      const trade = tradeById.get(sourceId);
+      if (trade) {
+        setModal({ type: 'trade_history', chainId: trade.chainId });
+      }
+      return;
+    }
     if (
       kind === 'account_purchase' ||
       kind === 'account_sale' ||
@@ -209,6 +230,26 @@ export function HomeView() {
             </div>
             <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
               Resell Account
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (tradableAccounts.length === 1) {
+                setModal({ type: 'trade_account', account: tradableAccounts[0] });
+              } else {
+                setAccountsFilter('unsold');
+                setActiveTab('accounts');
+              }
+            }}
+            className="flex min-h-[68px] flex-col items-start justify-between rounded-2xl border border-slate-200 bg-white p-3.5 text-left shadow-xs transition hover:border-cyan-500/40 active:scale-[0.98] dark:border-slate-800 dark:bg-[#111827]"
+          >
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-cyan-500/15 text-cyan-600 dark:text-cyan-400">
+              <ArrowRightLeft className="h-4 w-4" />
+            </div>
+            <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+              Trade Account
             </span>
           </button>
 
@@ -382,13 +423,20 @@ export function HomeView() {
         aria-label="CODM profit breakdown"
         className="rounded-3xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]"
       >
-        <div className="mb-2.5 flex items-center justify-between gap-2">
+        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
             CODM Profit Breakdown
           </h2>
-          <span className="tabular-nums rounded-full bg-indigo-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">
-            {summary.resoldCount} resold
-          </span>
+          <div className="flex items-center gap-1.5">
+            {summary.tradeCount > 0 && (
+              <span className="tabular-nums rounded-full bg-cyan-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-cyan-700 dark:text-cyan-300">
+                {summary.tradeCount} {summary.tradeCount === 1 ? 'trade' : 'trades'}
+              </span>
+            )}
+            <span className="tabular-nums rounded-full bg-indigo-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">
+              {summary.resoldCount} resold
+            </span>
+          </div>
         </div>
         <div className="grid grid-cols-3 gap-2 text-xs">
           <div className="min-w-0 rounded-2xl bg-slate-50 p-2.5 dark:bg-slate-900/60">
@@ -523,13 +571,15 @@ export function HomeView() {
                     ? 'Account Sale'
                     : tx.kind === 'account_resale'
                       ? 'Resold Account'
-                      : tx.kind === 'loan_received'
-                        ? 'Loan Received'
-                        : tx.kind === 'loan_repayment'
-                          ? 'Loan Repayment'
-                          : tx.kind === 'expense'
-                            ? 'Expense'
-                            : 'Other Income';
+                      : tx.kind === 'account_trade'
+                        ? 'Account Trade'
+                        : tx.kind === 'loan_received'
+                          ? 'Loan Received'
+                          : tx.kind === 'loan_repayment'
+                            ? 'Loan Repayment'
+                            : tx.kind === 'expense'
+                              ? 'Expense'
+                              : 'Other Income';
 
               return (
                 <button
@@ -543,17 +593,21 @@ export function HomeView() {
                       className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
                         tx.kind === 'account_resale'
                           ? 'bg-indigo-500/15 text-indigo-500'
-                          : tx.kind === 'loan_received'
-                            ? 'bg-sky-500/15 text-sky-500'
-                            : tx.kind === 'loan_repayment'
-                              ? 'bg-amber-500/15 text-amber-500'
-                              : isInflow
-                                ? 'bg-emerald-500/15 text-emerald-500'
-                                : 'bg-rose-500/15 text-rose-500'
+                          : tx.kind === 'account_trade'
+                            ? 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-400'
+                            : tx.kind === 'loan_received'
+                              ? 'bg-sky-500/15 text-sky-500'
+                              : tx.kind === 'loan_repayment'
+                                ? 'bg-amber-500/15 text-amber-500'
+                                : isInflow
+                                  ? 'bg-emerald-500/15 text-emerald-500'
+                                  : 'bg-rose-500/15 text-rose-500'
                       }`}
                     >
                       {tx.kind === 'account_resale' ? (
                         <Repeat className="h-4 w-4" />
+                      ) : tx.kind === 'account_trade' ? (
+                        <ArrowRightLeft className="h-4 w-4" />
                       ) : tx.kind === 'loan_received' || tx.kind === 'loan_repayment' ? (
                         <Landmark className="h-4 w-4" />
                       ) : isInflow ? (
