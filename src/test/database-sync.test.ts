@@ -6,10 +6,14 @@ import {
   clearUserDatabase,
   createAccount,
   createExpense,
+  createLoan,
+  createLoanRepayment,
   createOtherIncome,
   createResoldAccount,
   deleteAccount,
   deleteExpense,
+  deleteLoan,
+  deleteLoanRepayment,
   deleteOtherIncome,
   getDatabaseForUser,
   markAccountSold,
@@ -17,6 +21,8 @@ import {
   undoAccountSale,
   updateAccount,
   updateExpense,
+  updateLoan,
+  updateLoanRepayment,
   updateOtherIncome,
 } from '../db/database';
 import {
@@ -30,12 +36,17 @@ import type { CodmAccount, Expense } from '../types/finance';
 function createMemoryAdapter(initial?: Partial<RemoteDataset>): {
   adapter: RemoteSyncAdapter;
   store: RemoteDataset;
+  pushOrder: string[];
 } {
   const store: RemoteDataset = {
     accounts: [...(initial?.accounts ?? [])],
     expenses: [...(initial?.expenses ?? [])],
     otherIncomes: [...(initial?.otherIncomes ?? [])],
+    loans: [...(initial?.loans ?? [])],
+    loanRepayments: [...(initial?.loanRepayments ?? [])],
+    accountFundingAllocations: [...(initial?.accountFundingAllocations ?? [])],
   };
+  const pushOrder: string[] = [];
 
   const upsertById = <T extends { id: string }>(arr: T[], item: T) => {
     const idx = arr.findIndex((x) => x.id === item.id);
@@ -52,20 +63,93 @@ function createMemoryAdapter(initial?: Partial<RemoteDataset>): {
         accounts: store.accounts.map((a) => ({ ...a })),
         expenses: store.expenses.map((e) => ({ ...e })),
         otherIncomes: store.otherIncomes.map((i) => ({ ...i })),
+        loans: store.loans.map((l) => ({ ...l })),
+        loanRepayments: store.loanRepayments.map((r) => ({ ...r })),
+        accountFundingAllocations: store.accountFundingAllocations.map((al) => ({ ...al })),
       };
     },
-    async upsertAccount(_userId, record) {
-      upsertById(store.accounts, record);
+    async upsertAccountWithAllocations(_userId, record, activeAllocations) {
+      pushOrder.push(
+        `accountBundle:${record.id}:${record.deletedAt ? 'del' : 'put'}:${activeAllocations.length}`,
+      );
+      const existingAcc = store.accounts.find((a) => a.id === record.id);
+      if (existingAcc && record.serverVersion !== existingAcc.version) {
+        throw new Error(
+          `Concurrency conflict: account ${record.id} modified remotely.`,
+        );
+      }
+      const nextVersion = existingAcc
+        ? Math.max(record.version, existingAcc.version + 1)
+        : Math.max(1, record.version);
+      upsertById(store.accounts, { ...record, version: nextVersion });
+
+      // Replace allocations atomically for this account
+      const desiredLoanIds = new Set(activeAllocations.map((a) => a.loanId));
+      store.accountFundingAllocations = store.accountFundingAllocations.map((prev) =>
+        prev.accountId === record.id &&
+        !prev.deletedAt &&
+        (record.deletedAt !== null || !desiredLoanIds.has(prev.loanId))
+          ? { ...prev, deletedAt: record.updatedAt, version: prev.version + 1 }
+          : prev,
+      );
+      if (record.deletedAt === null) {
+        for (const al of activeAllocations) {
+          upsertById(store.accountFundingAllocations, { ...al });
+        }
+      }
+      return nextVersion;
     },
     async upsertExpense(_userId, record) {
+      pushOrder.push(`expense:${record.id}`);
       upsertById(store.expenses, record);
     },
     async upsertOtherIncome(_userId, record) {
+      pushOrder.push(`income:${record.id}`);
       upsertById(store.otherIncomes, record);
+    },
+    async upsertLoan(_userId, record) {
+      pushOrder.push(`loan:${record.id}:${record.deletedAt ? 'del' : 'put'}`);
+      const existing = store.loans.find((l) => l.id === record.id);
+      const nextVersion = existing
+        ? Math.max(record.version, existing.version + 1)
+        : Math.max(1, record.version);
+      upsertById(store.loans, { ...record, version: nextVersion });
+      return nextVersion;
+    },
+    async upsertLoanRepayment(_userId, record) {
+      pushOrder.push(`repayment:${record.id}:${record.deletedAt ? 'del' : 'put'}`);
+      const existing = store.loanRepayments.find((r) => r.id === record.id);
+      if (existing && existing.loanId !== record.loanId) {
+        throw new Error('Loan repayment parent loan reference cannot be reassigned.');
+      }
+      const unused = record.unusedBorrowedMinor ?? 0;
+      const other = record.otherFundsMinor ?? record.amountMinor - unused;
+      if (unused < 0 || other < 0 || unused + other !== record.amountMinor) {
+        throw new Error('Repayment funding split must equal repayment amount.');
+      }
+      if (!record.deletedAt) {
+        const loan = store.loans.find((l) => l.id === record.loanId);
+        if (loan) {
+          const allocated = store.accountFundingAllocations
+            .filter((a) => !a.deletedAt && a.loanId === record.loanId)
+            .reduce((s, a) => s + a.amountMinor, 0);
+          const otherUnused = store.loanRepayments
+            .filter((r) => !r.deletedAt && r.loanId === record.loanId && r.id !== record.id)
+            .reduce((s, r) => s + (r.unusedBorrowedMinor ?? 0), 0);
+          if (allocated + otherUnused + unused > loan.principalAmountMinor) {
+            throw new Error('Unused borrowed funds repayment exceeds remaining unused loan funds.');
+          }
+        }
+      }
+      const nextVersion = existing
+        ? Math.max(record.version, existing.version + 1)
+        : Math.max(1, record.version);
+      upsertById(store.loanRepayments, { ...record, version: nextVersion });
+      return nextVersion;
     },
   };
 
-  return { adapter, store };
+  return { adapter, store, pushOrder };
 }
 
 describe('IndexedDB persistence, CRUD, backup, and sync', () => {
@@ -198,7 +282,14 @@ describe('IndexedDB persistence, CRUD, backup, and sync', () => {
       expenses: [payload.expenses[0], payload.expenses[0]],
     };
     const res = await importBackupPayload(duplicatedPayload, testDb);
-    expect(res).toEqual({ accounts: 1, expenses: 1, otherIncomes: 1 });
+    expect(res).toEqual({
+      accounts: 1,
+      expenses: 1,
+      otherIncomes: 1,
+      loans: 0,
+      loanRepayments: 0,
+      accountFundingAllocations: 0,
+    });
     expect(await testDb.expenses.count()).toBe(1);
   });
 
@@ -402,10 +493,11 @@ describe('IndexedDB persistence, CRUD, backup, and sync', () => {
     expect(syncRes.pushedCount).toBe(1);
     expect(store.accounts[0].tradeType).toBe('resold');
 
-    // Export v2 backup and re-import
-    const v2Payload = await exportBackupPayload(testDb);
-    expect(v2Payload.schemaVersion).toBe(2);
-    expect(v2Payload.accounts[0].tradeType).toBe('resold');
+    // Export v3 backup and verify backwards-compatible import of v1 backup
+    const v3Payload = await exportBackupPayload(testDb);
+    expect(v3Payload.schemaVersion).toBe(3);
+    expect(v3Payload.accounts[0].tradeType).toBe('resold');
+    expect(v3Payload.accounts[0].fundingSource).toBe('personal');
 
     // Backward-compatible import of legacy v1 backup (without tradeType)
     const legacyV1Backup = {
@@ -468,14 +560,16 @@ describe('IndexedDB persistence, CRUD, backup, and sync', () => {
     expect(migrated).toBeDefined();
     expect(migrated?.remark).toBe('Existing V1 Account');
     expect(migrated?.tradeType).toBe('purchased');
+    expect(migrated?.fundingSource).toBe('personal');
     await upgradedDb.delete();
   });
 
-  it('self-heals local synced account misclassified by an older client upon v1.0.2 sync', async () => {
+  it('self-heals local synced account misclassified by an older client upon sync', async () => {
     const now = new Date().toISOString();
     const remoteResold: CodmAccount = {
       id: 'resold-healed-1',
       tradeType: 'resold',
+      fundingSource: 'personal',
       remark: 'Resold Account',
       purchaseAmountMinor: 4_000_000,
       purchasedAt: now,
@@ -517,7 +611,7 @@ describe('IndexedDB persistence, CRUD, backup, and sync', () => {
     const { adapter, store } = createMemoryAdapter();
     const rejectingAdapter: RemoteSyncAdapter = {
       ...adapter,
-      async upsertAccount() {
+      async upsertAccountWithAllocations() {
         throw new Error('Outdated app version cannot modify reselling records.');
       },
     };
@@ -530,5 +624,530 @@ describe('IndexedDB persistence, CRUD, backup, and sync', () => {
     expect((await testDb.accounts.get(resold.id))?.syncStatus).toBe('pending');
     expect((await testDb.expenses.get(exp.id))?.syncStatus).toBe('synced');
     expect(store.expenses).toHaveLength(1);
+  });
+
+  it('manages interest-free loans, partial/full repayments, excessive repayment rejection, and reference-safe deletion', async () => {
+    const loan = await createLoan(
+      {
+        lenderName: 'Kasun',
+        principalAmountMinor: 5_000_000, // 50,000 LKR
+        remark: 'Stock float',
+        dueDate: '2026-12-31',
+      },
+      testDb,
+    );
+    expect(loan.principalAmountMinor).toBe(5_000_000);
+    expect(loan.dueDate).toBe('2026-12-31');
+
+    // Invalid loan / repayment rejections
+    await expect(
+      createLoan({ lenderName: '   ', principalAmountMinor: 100_000 }, testDb),
+    ).rejects.toThrow();
+    await expect(
+      createLoanRepayment({ loanId: loan.id, amountMinor: 0 }, testDb),
+    ).rejects.toThrow();
+    await expect(
+      createLoanRepayment({ loanId: loan.id, amountMinor: 6_000_000 }, testDb),
+    ).rejects.toThrow(/exceeds/i);
+
+    // Partial repayment
+    const rep1 = await createLoanRepayment(
+      { loanId: loan.id, amountMinor: 2_000_000, remark: 'Part 1' },
+      testDb,
+    );
+
+    // Reject principal shrink below repaid amount
+    await expect(
+      updateLoan(
+        {
+          id: loan.id,
+          lenderName: 'Kasun',
+          principalAmountMinor: 1_500_000,
+          borrowedAt: loan.borrowedAt,
+        },
+        testDb,
+      ),
+    ).rejects.toThrow(/less than total repayments/i);
+
+    // Second repayment exceeds remaining 30,000 -> rejected
+    await expect(
+      createLoanRepayment({ loanId: loan.id, amountMinor: 3_500_000 }, testDb),
+    ).rejects.toThrow(/exceeds/i);
+
+    // Deleting loan while active repayment exists is blocked
+    await expect(deleteLoan(loan.id, testDb)).rejects.toThrow(/Cannot delete/i);
+
+    // Remaining exact 30,000 repayment marks loan effectively Paid; further repayment rejected
+    const rep2 = await createLoanRepayment(
+      { loanId: loan.id, amountMinor: 3_000_000 },
+      testDb,
+    );
+    await expect(
+      createLoanRepayment({ loanId: loan.id, amountMinor: 100 }, testDb),
+    ).rejects.toThrow(/already fully repaid/i);
+
+    // Edit repayment within bounds
+    await updateLoanRepayment(
+      {
+        id: rep2.id,
+        amountMinor: 2_500_000,
+        remark: 'Adjusted Part 2',
+        repaidAt: rep2.repaidAt,
+      },
+      testDb,
+    );
+
+    // Deleting both repayments allows clean loan deletion
+    await deleteLoanRepayment(rep1.id, testDb);
+    await deleteLoanRepayment(rep2.id, testDb);
+    await deleteLoan(loan.id, testDb);
+    expect((await testDb.loans.get(loan.id))?.deletedAt).not.toBeNull();
+  });
+
+  it('supports multiple loans per purchase, single loan across purchases, rejects excessive funding, and blocks older backups overwriting loans', async () => {
+    const loanA = await createLoan(
+      { lenderName: 'Lender A', principalAmountMinor: 3_000_000 },
+      testDb,
+    );
+    const loanB = await createLoan(
+      { lenderName: 'Lender B', principalAmountMinor: 4_000_000 },
+      testDb,
+    );
+
+    // Multi-loan mixed funding: 30k from A + 20k from B + 10k personal = 60k purchase
+    const acc1 = await createAccount(
+      {
+        remark: 'Mixed Dual-Loan Account',
+        purchaseAmountMinor: 6_000_000,
+        fundingSource: 'mixed',
+        fundingAllocations: [
+          { loanId: loanA.id, amountMinor: 3_000_000 },
+          { loanId: loanB.id, amountMinor: 2_000_000 },
+        ],
+      },
+      testDb,
+    );
+    expect(acc1.fundingSource).toBe('mixed');
+
+    // Selling acc1 or repaying part of loanB NEVER restores capacity on loanA (0 left),
+    // AND returning unused borrowed funds on loanB reduces remaining unused funds cleanly!
+    await markAccountSold({ id: acc1.id, sellingAmountMinor: 8_000_000 }, testDb);
+    // Repay 30k out of 40k on loanB (split: 10k unused borrowed + 20k other funds -> 10k unused left!)
+    await createLoanRepayment(
+      { loanId: loanB.id, amountMinor: 3_000_000, unusedBorrowedMinor: 1_000_000 },
+      testDb,
+    );
+
+    await expect(
+      createAccount(
+        {
+          remark: 'Overallocated From A',
+          purchaseAmountMinor: 1_000_000,
+          fundingSource: 'borrowed',
+          fundingAllocations: [{ loanId: loanA.id, amountMinor: 100_000 }],
+        },
+        testDb,
+      ),
+    ).rejects.toThrow(/exceeds remaining unused borrowing funds/i);
+
+    // Trying to allocate the old unallocated 20k from loanB after returning 10k unused MUST fail because only 10k remains!
+    await expect(
+      createAccount(
+        {
+          remark: 'Attempt Using Repaid Unused Funds',
+          purchaseAmountMinor: 2_000_000,
+          fundingSource: 'borrowed',
+          fundingAllocations: [{ loanId: loanB.id, amountMinor: 2_000_000 }],
+        },
+        testDb,
+      ),
+    ).rejects.toThrow(/exceeds remaining unused borrowing funds/i);
+
+    // The actually un-repaid 10k on loanB CAN fund a second full borrowed purchase!
+    const acc2 = await createAccount(
+      {
+        remark: 'Second Purchase From Loan B Remaining',
+        purchaseAmountMinor: 1_000_000,
+        fundingSource: 'borrowed',
+        fundingAllocations: [{ loanId: loanB.id, amountMinor: 1_000_000 }],
+      },
+      testDb,
+    );
+    expect(acc2.fundingSource).toBe('borrowed');
+
+    // Deleting loanB blocked while funding allocations reference it
+    await expect(deleteLoan(loanB.id, testDb)).rejects.toThrow(/Cannot delete/i);
+
+    // v3 Backup preserves everything, while v1/v2 backup import MUST be rejected while loans exist
+    const v3Backup = await exportBackupPayload(testDb);
+    expect(v3Backup.schemaVersion).toBe(3);
+    expect(v3Backup.loans).toHaveLength(2);
+    expect(v3Backup.loanRepayments).toHaveLength(1);
+    expect(v3Backup.accountFundingAllocations).toHaveLength(3);
+
+    const oldV2Backup = {
+      app: 'EvannFinance',
+      schemaVersion: 2,
+      exportedAt: new Date().toISOString(),
+      currency: 'LKR',
+      accounts: [],
+      expenses: [],
+      otherIncomes: [],
+    };
+    await expect(importBackupPayload(oldV2Backup, testDb)).rejects.toThrow(
+      /older backup \(v1\/v2\)/i,
+    );
+
+    // Deleting acc2 cascades soft-delete to its allocation cleanly
+    await deleteAccount(acc2.id, testDb);
+    const activeAllocsForAcc2 = (
+      await testDb.accountFundingAllocations.where('accountId').equals(acc2.id).toArray()
+    ).filter((a) => !a.deletedAt);
+    expect(activeAllocsForAcc2).toHaveLength(0);
+
+    // Restore full v3 backup
+    const restored = await importBackupPayload(v3Backup, testDb);
+    expect(restored.loans).toBe(2);
+    expect(restored.accountFundingAllocations).toBe(3);
+  });
+
+  it('enforces chronological dates across loans, repayments, funded purchases, and backups', async () => {
+    const tBorrowed = new Date('2026-08-10T10:00:00.000Z').toISOString();
+    const tBefore = new Date('2026-08-09T10:00:00.000Z').toISOString();
+    const tAfter = new Date('2026-08-12T10:00:00.000Z').toISOString();
+
+    const loan = await createLoan(
+      { lenderName: 'Chrono Lender', principalAmountMinor: 5_000_000, borrowedAt: tBorrowed },
+      testDb,
+    );
+
+    // Repayment preceding borrowedAt -> rejected
+    await expect(
+      createLoanRepayment(
+        { loanId: loan.id, amountMinor: 1_000_000, repaidAt: tBefore },
+        testDb,
+      ),
+    ).rejects.toThrow(/cannot precede the loan borrowed date/i);
+
+    // Purchase using loan preceding borrowedAt -> rejected
+    await expect(
+      createAccount(
+        {
+          remark: 'Backdated Mixed Account',
+          purchaseAmountMinor: 2_000_000,
+          purchasedAt: tBefore,
+          fundingSource: 'borrowed',
+          fundingAllocations: [{ loanId: loan.id, amountMinor: 2_000_000 }],
+        },
+        testDb,
+      ),
+    ).rejects.toThrow(/cannot precede the borrowed date/i);
+
+    const validAcc = await createAccount(
+      {
+        remark: 'Valid Funded Account',
+        purchaseAmountMinor: 2_000_000,
+        purchasedAt: tBorrowed,
+        fundingSource: 'borrowed',
+        fundingAllocations: [{ loanId: loan.id, amountMinor: 2_000_000 }],
+      },
+      testDb,
+    );
+    await createLoanRepayment(
+      { loanId: loan.id, amountMinor: 1_000_000, repaidAt: tBorrowed },
+      testDb,
+    );
+
+    // Moving loan borrowedAt AFTER funded purchase or repayment -> rejected
+    await expect(
+      updateLoan(
+        {
+          id: loan.id,
+          lenderName: loan.lenderName,
+          principalAmountMinor: loan.principalAmountMinor,
+          borrowedAt: tAfter,
+        },
+        testDb,
+      ),
+    ).rejects.toThrow(/cannot be moved after/i);
+
+    // Moving funded account purchase date BEFORE loan borrowedAt -> rejected
+    await expect(
+      updateAccount(
+        {
+          id: validAcc.id,
+          remark: validAcc.remark,
+          purchaseAmountMinor: validAcc.purchaseAmountMinor,
+          purchasedAt: tBefore,
+        },
+        testDb,
+      ),
+    ).rejects.toThrow(/cannot precede the borrowed date/i);
+
+    // Tampered backup with mismatched fundingSource vs allocations -> rejected
+    const badBackup = await exportBackupPayload(testDb);
+    badBackup.accounts[0] = { ...badBackup.accounts[0], fundingSource: 'personal' };
+    await expect(importBackupPayload(badBackup, testDb)).rejects.toThrow(
+      /Personal account.*cannot have loan allocations/i,
+    );
+  });
+
+  it('synchronizes account bundles atomically, releases capacity first, and recovers safely from atomic rejection or conflicts', async () => {
+    const loan = await createLoan(
+      { lenderName: 'Sync Lender', principalAmountMinor: 5_000_000 },
+      testDb,
+    );
+    const acc = await createAccount(
+      {
+        remark: 'Sync Mixed Account',
+        purchaseAmountMinor: 6_000_000,
+        fundingSource: 'mixed',
+        fundingAllocations: [{ loanId: loan.id, amountMinor: 4_000_000 }],
+      },
+      testDb,
+    );
+    const rep = await createLoanRepayment(
+      { loanId: loan.id, amountMinor: 1_500_000, remark: 'First payment' },
+      testDb,
+    );
+
+    const { adapter, store, pushOrder } = createMemoryAdapter();
+    const res1 = await runSync('user-sync-order', adapter, testDb);
+    expect(res1.pushedCount).toBe(3); // loan + atomic(account+alloc) + repayment
+    expect(store.loans).toHaveLength(1);
+    expect(store.accounts).toHaveLength(1);
+    expect(store.loanRepayments).toHaveLength(1);
+    expect(store.accountFundingAllocations).toHaveLength(1);
+
+    // Parents MUST push before atomic account bundle and before repayment
+    const loanIdx = pushOrder.findIndex((x) => x.startsWith(`loan:${loan.id}`));
+    const bundleIdx = pushOrder.findIndex((x) => x.startsWith(`accountBundle:${acc.id}`));
+    const repIdx = pushOrder.findIndex((x) => x.startsWith(`repayment:${rep.id}`));
+    expect(loanIdx).toBeLessThan(bundleIdx);
+    expect(loanIdx).toBeLessThan(repIdx);
+
+    // Shrink account purchase price + allocation AND shrink loan principal offline:
+    // Pass 1 pushes atomic account bundle shrink FIRST, Pass 2 updates loan principal cleanly!
+    await updateAccount(
+      {
+        id: acc.id,
+        remark: 'Sync Shrunk Account',
+        purchaseAmountMinor: 2_500_000,
+        purchasedAt: acc.purchasedAt,
+        fundingSource: 'mixed',
+        fundingAllocations: [{ loanId: loan.id, amountMinor: 1_500_000 }],
+      },
+      testDb,
+    );
+    await updateLoan(
+      {
+        id: loan.id,
+        lenderName: loan.lenderName,
+        principalAmountMinor: 3_000_000,
+        borrowedAt: loan.borrowedAt,
+      },
+      testDb,
+    );
+    pushOrder.length = 0;
+    const shrinkRes = await runSync('user-sync-order', adapter, testDb);
+    expect(shrinkRes.pushedCount).toBe(2);
+    expect(pushOrder[0]).toMatch(new RegExp(`^accountBundle:${acc.id}:put:1$`));
+    expect(pushOrder[1]).toBe(`loan:${loan.id}:put`);
+
+    // Simulate failed atomic account+allocation bundle push (e.g. concurrent capacity failure on server):
+    // Neither remote account nor remote allocations change, and local pending data stays intact!
+    const failedAcc = await createAccount(
+      {
+        remark: 'Atomic Rollback Account',
+        purchaseAmountMinor: 1_000_000,
+        fundingSource: 'borrowed',
+        fundingAllocations: [{ loanId: loan.id, amountMinor: 1_000_000 }],
+      },
+      testDb,
+    );
+    const validExp = await createExpense({ remark: 'Valid Sync Exp', amountMinor: 50_000 }, testDb);
+    const atomicFailAdapter: RemoteSyncAdapter = {
+      ...adapter,
+      async upsertAccountWithAllocations(_userId, record, allocs) {
+        if (record.id === failedAcc.id) {
+          throw new Error('Allocation exceeds currently available loan funds.');
+        }
+        return adapter.upsertAccountWithAllocations(_userId, record, allocs);
+      },
+    };
+    await expect(runSync('user-sync-order', atomicFailAdapter, testDb)).rejects.toThrow(
+      /exceeds currently available loan funds/i,
+    );
+    expect(store.accounts.find((a) => a.id === failedAcc.id)).toBeUndefined();
+    expect(
+      store.accountFundingAllocations.filter((al) => al.accountId === failedAcc.id),
+    ).toHaveLength(0);
+    expect((await testDb.accounts.get(failedAcc.id))?.syncStatus).toBe('pending');
+    expect((await testDb.expenses.get(validExp.id))?.syncStatus).toBe('synced');
+  });
+
+  it('tracks repayment funding sources (Other Funds vs Unused Borrowed vs Split), blocks overuse, and orders sync capacity release', async () => {
+    const loan = await createLoan(
+      { lenderName: 'Split Lender', principalAmountMinor: 10_000_000 },
+      testDb,
+    );
+    await createAccount(
+      {
+        remark: 'Purchased With 40k Borrowed',
+        purchaseAmountMinor: 4_000_000,
+        fundingSource: 'borrowed',
+        fundingAllocations: [{ loanId: loan.id, amountMinor: 4_000_000 }],
+      },
+      testDb,
+    );
+
+    // Default repayment uses Other Funds (unusedBorrowedMinor = 0, otherFundsMinor = 20k)
+    const repOther = await createLoanRepayment(
+      { loanId: loan.id, amountMinor: 2_000_000, remark: 'From sales' },
+      testDb,
+    );
+    expect(repOther.unusedBorrowedMinor).toBe(0);
+    expect(repOther.otherFundsMinor).toBe(2_000_000);
+
+    // Unused borrowed funds left = 100k - 40k = 60k; split repayment with 30k unused + 10k other leaves 30k unused
+    // Total repaid = 20k + 40k = 60k; allocated (40k) + repaidFromUnused (30k) = 70k
+    const repSplit = await createLoanRepayment(
+      {
+        loanId: loan.id,
+        amountMinor: 4_000_000,
+        unusedBorrowedMinor: 3_000_000,
+        remark: 'Split return',
+      },
+      testDb,
+    );
+    expect(repSplit.unusedBorrowedMinor).toBe(3_000_000);
+    expect(repSplit.otherFundsMinor).toBe(1_000_000);
+
+    // Remaining unused borrowing funds = 30k -> trying to allocate 40k MUST fail
+    await expect(
+      createAccount(
+        {
+          remark: 'Over-allocate Unused 40k',
+          purchaseAmountMinor: 4_000_000,
+          fundingSource: 'borrowed',
+          fundingAllocations: [{ loanId: loan.id, amountMinor: 4_000_000 }],
+        },
+        testDb,
+      ),
+    ).rejects.toThrow(/exceeds remaining unused borrowing funds/i);
+
+    // Shrinking principal to 65k (>= 60k total repaid, but < 40k allocated + 30k unused = 70k) MUST fail
+    await expect(
+      updateLoan(
+        {
+          id: loan.id,
+          lenderName: loan.lenderName,
+          principalAmountMinor: 6_500_000,
+          borrowedAt: loan.borrowedAt,
+        },
+        testDb,
+      ),
+    ).rejects.toThrow(/allocated CODM funding plus repayments funded from unused borrowed cash/i);
+
+    // Sync initial state cleanly
+    const { adapter, store, pushOrder } = createMemoryAdapter();
+    await runSync('user-split-sync', adapter, testDb);
+    expect(store.loanRepayments).toHaveLength(2);
+
+    // Edit split repayment offline to reduce unusedBorrowedMinor from 30k -> 10k, freeing 20k unused funds,
+    // and immediately allocate 50k (30k + 20k) to a new purchase.
+    // Pass 1 MUST push the updated repayment BEFORE Pass 2 pushes the new account allocation!
+    await updateLoanRepayment(
+      {
+        id: repSplit.id,
+        amountMinor: 4_000_000,
+        unusedBorrowedMinor: 1_000_000,
+        remark: 'Updated split',
+        repaidAt: repSplit.repaidAt,
+      },
+      testDb,
+    );
+    const accSecond = await createAccount(
+      {
+        remark: 'Allocated After Freed Unused Cash',
+        purchaseAmountMinor: 5_000_000,
+        fundingSource: 'borrowed',
+        fundingAllocations: [{ loanId: loan.id, amountMinor: 5_000_000 }],
+      },
+      testDb,
+    );
+    pushOrder.length = 0;
+    const syncRes = await runSync('user-split-sync', adapter, testDb);
+    expect(syncRes.pushedCount).toBe(2);
+    expect(pushOrder[0]).toBe(`repayment:${repSplit.id}:put`);
+    expect(pushOrder[1]).toBe(`accountBundle:${accSecond.id}:put:1`);
+  });
+
+  it('recovers cleanly via SyncConflict when PostgreSQL rejects a concurrent TOCTOU account write', async () => {
+    const loan = await createLoan(
+      { lenderName: 'Race Lender', principalAmountMinor: 8_000_000 },
+      testDb,
+    );
+    const acc = await createAccount(
+      {
+        remark: 'Initial Race Account',
+        purchaseAmountMinor: 4_000_000,
+        fundingSource: 'borrowed',
+        fundingAllocations: [{ loanId: loan.id, amountMinor: 4_000_000 }],
+      },
+      testDb,
+    );
+
+    const { adapter, store } = createMemoryAdapter();
+    await runSync('user-race', adapter, testDb);
+
+    // Local device edits account offline (still thinks server is at v1)
+    await updateAccount(
+      {
+        id: acc.id,
+        remark: 'Local Concurrent Edit',
+        purchaseAmountMinor: 5_000_000,
+        purchasedAt: acc.purchasedAt,
+        fundingSource: 'mixed',
+        fundingAllocations: [{ loanId: loan.id, amountMinor: 3_000_000 }],
+      },
+      testDb,
+    );
+
+    // Simulate another session committing v2 on the server right after this device's initial fetchAll:
+    let injectedRace = false;
+    const raceAdapter: RemoteSyncAdapter = {
+      ...adapter,
+      async fetchAll(userId) {
+        const snapshot = await adapter.fetchAll(userId);
+        if (!injectedRace) {
+          injectedRace = true;
+          // Mutate remote store AFTER fetchAll returns v1 snapshot -> next RPC sees v2 !== expected v1!
+          store.accounts = store.accounts.map((a) =>
+            a.id === acc.id ? { ...a, remark: 'Remote Concurrent Commit', version: 2 } : a,
+          );
+        }
+        return snapshot;
+      },
+    };
+
+    // Pass 3 RPC hits PostgreSQL Concurrency conflict; local record MUST remain pending without data loss
+    await expect(runSync('user-race', raceAdapter, testDb)).rejects.toThrow(/Concurrency conflict/i);
+    const pendingAfterRace = await testDb.accounts.get(acc.id);
+    expect(pendingAfterRace?.syncStatus).toBe('pending');
+    expect(pendingAfterRace?.remark).toBe('Local Concurrent Edit');
+
+    // Subsequent sync automatically pulls remote v2, flags structured SyncConflict (with allocations), and recovers via keep_remote!
+    const conflictRun = await runSync('user-race', adapter, testDb);
+    expect(conflictRun.conflictCount).toBe(1);
+    const conflict = await testDb.syncConflicts.get(`account:${acc.id}`);
+    expect(conflict).toBeDefined();
+    expect(conflict?.localAllocations).toHaveLength(1);
+    expect(conflict?.remoteAllocations).toHaveLength(1);
+
+    await resolveSyncConflict(`account:${acc.id}`, 'keep_remote', testDb);
+    expect((await testDb.accounts.get(acc.id))?.remark).toBe('Remote Concurrent Commit');
+    expect((await testDb.accounts.get(acc.id))?.syncStatus).toBe('synced');
+    expect(await testDb.syncConflicts.count()).toBe(0);
   });
 });

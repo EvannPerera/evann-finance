@@ -6,6 +6,7 @@ import { SettingsModal } from './components/modals/SettingsModal';
 import { FinanceProvider, useFinance } from './context/FinanceContext';
 import { AccountsView } from './views/AccountsView';
 import { HomeView } from './views/HomeView';
+import { LoansView } from './views/LoansView';
 import { ReportsView } from './views/ReportsView';
 import { TransactionsView } from './views/TransactionsView';
 
@@ -18,6 +19,7 @@ function AppShell() {
       <main className="safe-main mx-auto w-full max-w-2xl pt-4">
         {activeTab === 'home' && <HomeView />}
         {activeTab === 'accounts' && <AccountsView />}
+        {activeTab === 'loans' && <LoansView />}
         {activeTab === 'transactions' && <TransactionsView />}
         {activeTab === 'reports' && <ReportsView />}
       </main>

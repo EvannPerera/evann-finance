@@ -2,7 +2,9 @@ import { useMemo } from 'react';
 import {
   ArrowDownLeft,
   ArrowUpRight,
+  Coins,
   Gamepad2,
+  Landmark,
   Package,
   Plus,
   Repeat,
@@ -25,12 +27,25 @@ export function HomeView() {
     accounts,
     expenses,
     otherIncomes,
+    loans,
+    loanRepayments,
+    accountFundingAllocations,
     selectedYear,
     selectedMonth,
     setModal,
     setActiveTab,
     openUnsoldAccounts,
+    openLoansTab,
   } = useFinance();
+
+  const loanContext = useMemo(
+    () => ({
+      loans,
+      repayments: loanRepayments,
+      allocations: accountFundingAllocations,
+    }),
+    [loans, loanRepayments, accountFundingAllocations],
+  );
 
   const summary = useMemo(
     () =>
@@ -40,8 +55,9 @@ export function HomeView() {
         otherIncomes,
         selectedYear,
         selectedMonth,
+        loanContext,
       ),
-    [accounts, expenses, otherIncomes, selectedYear, selectedMonth],
+    [accounts, expenses, otherIncomes, selectedYear, selectedMonth, loanContext],
   );
 
   const comparison = useMemo(
@@ -52,13 +68,14 @@ export function HomeView() {
         otherIncomes,
         selectedYear,
         selectedMonth,
+        loanContext,
       ),
-    [accounts, expenses, otherIncomes, selectedYear, selectedMonth],
+    [accounts, expenses, otherIncomes, selectedYear, selectedMonth, loanContext],
   );
 
   const recentTransactions = useMemo(
-    () => buildUnifiedTransactions(accounts, expenses, otherIncomes).slice(0, 6),
-    [accounts, expenses, otherIncomes],
+    () => buildUnifiedTransactions(accounts, expenses, otherIncomes, loanContext).slice(0, 6),
+    [accounts, expenses, otherIncomes, loanContext],
   );
 
   const accountById = useMemo(
@@ -73,6 +90,11 @@ export function HomeView() {
     () => new Map(otherIncomes.map((i) => [i.id, i])),
     [otherIncomes],
   );
+  const loanById = useMemo(() => new Map(loans.map((l) => [l.id, l])), [loans]);
+  const repaymentById = useMemo(
+    () => new Map(loanRepayments.map((r) => [r.id, r])),
+    [loanRepayments],
+  );
 
   const handleOpenTransaction = (kind: string, sourceId: string) => {
     if (
@@ -82,6 +104,12 @@ export function HomeView() {
     ) {
       const account = accountById.get(sourceId);
       if (account) setModal({ type: 'edit_account', account });
+    } else if (kind === 'loan_received') {
+      const loan = loanById.get(sourceId);
+      if (loan) setModal({ type: 'edit_loan', loan });
+    } else if (kind === 'loan_repayment') {
+      const repayment = repaymentById.get(sourceId);
+      if (repayment) setModal({ type: 'edit_repayment', repayment });
     } else if (kind === 'expense') {
       const expense = expenseById.get(sourceId);
       if (expense) setModal({ type: 'edit_expense', expense });
@@ -155,82 +183,125 @@ export function HomeView() {
         </div>
       </section>
 
-      {/* Quick Actions (including Resell Account) */}
-      <section aria-label="Quick actions" className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
-        <button
-          type="button"
-          onClick={() => setModal({ type: 'buy_account' })}
-          className="flex min-h-[68px] flex-col items-start justify-between rounded-2xl border border-slate-200 bg-white p-3.5 text-left shadow-xs transition hover:border-emerald-500/40 active:scale-[0.98] dark:border-slate-800 dark:bg-[#111827]"
-        >
-          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200">
-            <Gamepad2 className="h-4 w-4" />
-          </div>
-          <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
-            Buy Account
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setModal({ type: 'resell_account' })}
-          className="flex min-h-[68px] flex-col items-start justify-between rounded-2xl border border-slate-200 bg-white p-3.5 text-left shadow-xs transition hover:border-indigo-500/40 active:scale-[0.98] dark:border-slate-800 dark:bg-[#111827]"
-        >
-          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-500">
-            <Repeat className="h-4 w-4" />
-          </div>
-          <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
-            Resell Account
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setModal({ type: 'add_expense' })}
-          className="flex min-h-[68px] flex-col items-start justify-between rounded-2xl border border-slate-200 bg-white p-3.5 text-left shadow-xs transition hover:border-rose-500/40 active:scale-[0.98] dark:border-slate-800 dark:bg-[#111827]"
-        >
-          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-rose-500/15 text-rose-500">
-            <ArrowUpRight className="h-4 w-4" />
-          </div>
-          <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
-            Add Expense
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setModal({ type: 'add_income' })}
-          className="flex min-h-[68px] flex-col items-start justify-between rounded-2xl border border-slate-200 bg-white p-3.5 text-left shadow-xs transition hover:border-emerald-500/40 active:scale-[0.98] dark:border-slate-800 dark:bg-[#111827]"
-        >
-          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-500">
-            <Plus className="h-4 w-4" />
-          </div>
-          <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
-            Add Income
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onClick={openUnsoldAccounts}
-          className="col-span-2 flex min-h-[60px] items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-3.5 text-left shadow-xs transition hover:border-amber-500/40 active:scale-[0.98] sm:col-span-1 sm:min-h-[68px] sm:flex-col sm:items-start dark:border-slate-800 dark:bg-[#111827]"
-        >
-          <div className="flex items-center gap-2.5 sm:w-full sm:justify-between">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-500/15 text-amber-500">
-              <Package className="h-4 w-4" />
+      {/* Quick Actions */}
+      <section aria-label="Quick actions" className="space-y-2.5">
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+          <button
+            type="button"
+            onClick={() => setModal({ type: 'buy_account' })}
+            className="flex min-h-[68px] flex-col items-start justify-between rounded-2xl border border-slate-200 bg-white p-3.5 text-left shadow-xs transition hover:border-emerald-500/40 active:scale-[0.98] dark:border-slate-800 dark:bg-[#111827]"
+          >
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+              <Gamepad2 className="h-4 w-4" />
             </div>
-            <span className="text-xs font-semibold text-slate-900 sm:hidden dark:text-slate-100">
-              Unsold Accounts
+            <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+              Buy Account
             </span>
-          </div>
-          <div className="flex items-center gap-2 sm:mt-2 sm:w-full sm:justify-between">
-            <span className="hidden text-xs font-semibold text-slate-900 sm:inline dark:text-slate-100">
-              Unsold
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setModal({ type: 'resell_account' })}
+            className="flex min-h-[68px] flex-col items-start justify-between rounded-2xl border border-slate-200 bg-white p-3.5 text-left shadow-xs transition hover:border-indigo-500/40 active:scale-[0.98] dark:border-slate-800 dark:bg-[#111827]"
+          >
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-500">
+              <Repeat className="h-4 w-4" />
+            </div>
+            <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+              Resell Account
             </span>
-            <span className="tabular-nums rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-600 dark:text-amber-400">
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setModal({ type: 'take_loan' })}
+            className="flex min-h-[68px] flex-col items-start justify-between rounded-2xl border border-slate-200 bg-white p-3.5 text-left shadow-xs transition hover:border-sky-500/40 active:scale-[0.98] dark:border-slate-800 dark:bg-[#111827]"
+          >
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-sky-500/15 text-sky-500">
+              <Landmark className="h-4 w-4" />
+            </div>
+            <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+              Take Loan
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setModal({ type: 'repay_loan' })}
+            className="flex min-h-[68px] flex-col items-start justify-between rounded-2xl border border-slate-200 bg-white p-3.5 text-left shadow-xs transition hover:border-amber-500/40 active:scale-[0.98] dark:border-slate-800 dark:bg-[#111827]"
+          >
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-amber-500/15 text-amber-500">
+              <Coins className="h-4 w-4" />
+            </div>
+            <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+              Repay Loan
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setModal({ type: 'add_expense' })}
+            className="flex min-h-[68px] flex-col items-start justify-between rounded-2xl border border-slate-200 bg-white p-3.5 text-left shadow-xs transition hover:border-rose-500/40 active:scale-[0.98] dark:border-slate-800 dark:bg-[#111827]"
+          >
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-rose-500/15 text-rose-500">
+              <ArrowUpRight className="h-4 w-4" />
+            </div>
+            <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+              Add Expense
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setModal({ type: 'add_income' })}
+            className="flex min-h-[68px] flex-col items-start justify-between rounded-2xl border border-slate-200 bg-white p-3.5 text-left shadow-xs transition hover:border-emerald-500/40 active:scale-[0.98] dark:border-slate-800 dark:bg-[#111827]"
+          >
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-500">
+              <Plus className="h-4 w-4" />
+            </div>
+            <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+              Add Income
+            </span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5">
+          <button
+            type="button"
+            onClick={openUnsoldAccounts}
+            className="flex min-h-[54px] items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white px-3.5 py-2.5 text-left shadow-xs transition hover:border-amber-500/40 active:scale-[0.98] dark:border-slate-800 dark:bg-[#111827]"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-500/15 text-amber-500">
+                <Package className="h-4 w-4" />
+              </div>
+              <span className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                Unsold Accounts
+              </span>
+            </div>
+            <span className="tabular-nums shrink-0 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-600 dark:text-amber-400">
               {summary.unsoldInventoryCount}
             </span>
-          </div>
-        </button>
+          </button>
+
+          <button
+            type="button"
+            onClick={openLoansTab}
+            className="flex min-h-[54px] items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white px-3.5 py-2.5 text-left shadow-xs transition hover:border-sky-500/40 active:scale-[0.98] dark:border-slate-800 dark:bg-[#111827]"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-sky-500/15 text-sky-500">
+                <Landmark className="h-4 w-4" />
+              </div>
+              <span className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                Debt Balance
+              </span>
+            </div>
+            <span className="tabular-nums shrink-0 text-[11px] font-semibold text-amber-600 dark:text-amber-400">
+              {formatCurrency(summary.outstandingDebtAsOfPeriodEndMinor, { compact: true })}
+            </span>
+          </button>
+        </div>
       </section>
 
       {/* Monthly Financial Metrics Grid */}
@@ -241,7 +312,9 @@ export function HomeView() {
             {formatCurrency(summary.accountInvestmentMinor)}
           </p>
           <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-            {summary.purchasedCount} bought this month
+            {summary.borrowedFundedPurchasesMinor > 0
+              ? `Personal ${formatCurrency(summary.personalFundedPurchasesMinor, { compact: true })} · Loan ${formatCurrency(summary.borrowedFundedPurchasesMinor, { compact: true })}`
+              : `${summary.purchasedCount} bought this month`}
           </p>
         </div>
 
@@ -297,7 +370,9 @@ export function HomeView() {
             {formatCurrency(summary.unsoldInventoryValueMinor)}
           </p>
           <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-            {summary.unsoldInventoryCount} unsold at period end
+            {summary.unsoldBorrowedCapitalMinor > 0
+              ? `Personal ${formatCurrency(summary.unsoldPersonalCapitalMinor, { compact: true })} · Borrowed ${formatCurrency(summary.unsoldBorrowedCapitalMinor, { compact: true })}`
+              : `${summary.unsoldInventoryCount} unsold at period end`}
           </p>
         </div>
       </section>
@@ -361,6 +436,55 @@ export function HomeView() {
         </div>
       </section>
 
+      {/* Compact Monthly Loans & Debt Snapshot */}
+      {(summary.loansReceivedMinor > 0 ||
+        summary.loanRepaymentsMinor > 0 ||
+        summary.outstandingDebtAsOfPeriodEndMinor > 0) && (
+        <section
+          aria-label="Loans summary"
+          className="rounded-3xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]"
+        >
+          <div className="mb-2.5 flex items-center justify-between gap-2">
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              Loans & Liabilities
+            </h2>
+            <button
+              type="button"
+              onClick={openLoansTab}
+              className="text-xs font-semibold text-sky-600 hover:underline dark:text-sky-400"
+            >
+              Manage loans
+            </button>
+          </div>
+          <div className="grid grid-cols-3 gap-2 text-xs">
+            <div className="min-w-0 rounded-2xl bg-slate-50 p-2.5 dark:bg-slate-900/60">
+              <span className="block truncate text-[11px] text-slate-500 dark:text-slate-400">
+                Received
+              </span>
+              <span className="tabular-nums mt-0.5 block break-words font-semibold text-sky-600 dark:text-sky-400">
+                {formatCurrency(summary.loansReceivedMinor)}
+              </span>
+            </div>
+            <div className="min-w-0 rounded-2xl bg-slate-50 p-2.5 dark:bg-slate-900/60">
+              <span className="block truncate text-[11px] text-slate-500 dark:text-slate-400">
+                Repaid
+              </span>
+              <span className="tabular-nums mt-0.5 block break-words font-semibold text-slate-700 dark:text-slate-200">
+                {formatCurrency(summary.loanRepaymentsMinor)}
+              </span>
+            </div>
+            <div className="min-w-0 rounded-2xl bg-slate-50 p-2.5 dark:bg-slate-900/60">
+              <span className="block truncate text-[11px] text-slate-500 dark:text-slate-400">
+                Period-End Debt
+              </span>
+              <span className="tabular-nums mt-0.5 block break-words font-bold text-amber-600 dark:text-amber-400">
+                {formatCurrency(summary.outstandingDebtAsOfPeriodEndMinor)}
+              </span>
+            </div>
+          </div>
+        </section>
+      )}
+
       {/* Recent Transactions */}
       <section className="rounded-3xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
         <div className="mb-3 flex items-center justify-between">
@@ -399,9 +523,13 @@ export function HomeView() {
                     ? 'Account Sale'
                     : tx.kind === 'account_resale'
                       ? 'Resold Account'
-                      : tx.kind === 'expense'
-                        ? 'Expense'
-                        : 'Other Income';
+                      : tx.kind === 'loan_received'
+                        ? 'Loan Received'
+                        : tx.kind === 'loan_repayment'
+                          ? 'Loan Repayment'
+                          : tx.kind === 'expense'
+                            ? 'Expense'
+                            : 'Other Income';
 
               return (
                 <button
@@ -415,13 +543,19 @@ export function HomeView() {
                       className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
                         tx.kind === 'account_resale'
                           ? 'bg-indigo-500/15 text-indigo-500'
-                          : isInflow
-                            ? 'bg-emerald-500/15 text-emerald-500'
-                            : 'bg-rose-500/15 text-rose-500'
+                          : tx.kind === 'loan_received'
+                            ? 'bg-sky-500/15 text-sky-500'
+                            : tx.kind === 'loan_repayment'
+                              ? 'bg-amber-500/15 text-amber-500'
+                              : isInflow
+                                ? 'bg-emerald-500/15 text-emerald-500'
+                                : 'bg-rose-500/15 text-rose-500'
                       }`}
                     >
                       {tx.kind === 'account_resale' ? (
                         <Repeat className="h-4 w-4" />
+                      ) : tx.kind === 'loan_received' || tx.kind === 'loan_repayment' ? (
+                        <Landmark className="h-4 w-4" />
                       ) : isInflow ? (
                         <ArrowDownLeft className="h-4 w-4" />
                       ) : (

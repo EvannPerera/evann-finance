@@ -15,12 +15,24 @@ export function ReportsView() {
     accounts,
     expenses,
     otherIncomes,
+    loans,
+    loanRepayments,
+    accountFundingAllocations,
     selectedYear,
     selectedMonth,
     setSelectedPeriod,
   } = useFinance();
 
   const [reportMode, setReportMode] = useState<'monthly' | 'yearly'>('monthly');
+
+  const loanContext = useMemo(
+    () => ({
+      loans,
+      repayments: loanRepayments,
+      allocations: accountFundingAllocations,
+    }),
+    [loans, loanRepayments, accountFundingAllocations],
+  );
 
   const summary = useMemo(
     () =>
@@ -31,9 +43,16 @@ export function ReportsView() {
             otherIncomes,
             selectedYear,
             selectedMonth,
+            loanContext,
           )
-        : calculateYearlySummary(accounts, expenses, otherIncomes, selectedYear),
-    [reportMode, accounts, expenses, otherIncomes, selectedYear, selectedMonth],
+        : calculateYearlySummary(
+            accounts,
+            expenses,
+            otherIncomes,
+            selectedYear,
+            loanContext,
+          ),
+    [reportMode, accounts, expenses, otherIncomes, selectedYear, selectedMonth, loanContext],
   );
 
   const comparison = useMemo(
@@ -44,13 +63,21 @@ export function ReportsView() {
         otherIncomes,
         selectedYear,
         selectedMonth,
+        loanContext,
       ),
-    [accounts, expenses, otherIncomes, selectedYear, selectedMonth],
+    [accounts, expenses, otherIncomes, selectedYear, selectedMonth, loanContext],
   );
 
   const yearlyBreakdown = useMemo(
-    () => calculateYearMonthlyBreakdown(accounts, expenses, otherIncomes, selectedYear),
-    [accounts, expenses, otherIncomes, selectedYear],
+    () =>
+      calculateYearMonthlyBreakdown(
+        accounts,
+        expenses,
+        otherIncomes,
+        selectedYear,
+        loanContext,
+      ),
+    [accounts, expenses, otherIncomes, selectedYear, loanContext],
   );
 
   const prevMonth = getPreviousMonth(selectedYear, selectedMonth);
@@ -113,10 +140,26 @@ export function ReportsView() {
         <dl className="mt-4 space-y-3 text-sm">
           <div className="flex items-center justify-between gap-3">
             <dt className="min-w-0 text-slate-600 dark:text-slate-300">
-              CODM Account Investments (Purchased)
+              CODM Purchases (Personal Funds)
             </dt>
             <dd className="tabular-nums shrink-0 text-right font-semibold text-slate-900 dark:text-slate-100">
-              {formatCurrency(summary.accountInvestmentMinor)}
+              {formatCurrency(summary.personalFundedPurchasesMinor)}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <dt className="min-w-0 text-slate-600 dark:text-slate-300">
+              CODM Purchases (Loan-Funded)
+            </dt>
+            <dd className="tabular-nums shrink-0 text-right font-semibold text-sky-600 dark:text-sky-400">
+              {formatCurrency(summary.borrowedFundedPurchasesMinor)}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <dt className="min-w-0 text-slate-600 dark:text-slate-300">
+              Total CODM Account Investments
+            </dt>
+            <dd className="tabular-nums shrink-0 text-right font-semibold text-slate-900 dark:text-slate-100">
+              {formatCurrency(summary.accountInvestmentMinor)} ({summary.purchasedCount})
             </dd>
           </div>
           <div className="flex items-center justify-between gap-3">
@@ -205,6 +248,28 @@ export function ReportsView() {
             </div>
             <div className="mt-2 flex items-center justify-between gap-3">
               <dt className="min-w-0 text-slate-600 dark:text-slate-300">
+                Loans Received (Principal)
+              </dt>
+              <dd className="tabular-nums shrink-0 text-right font-semibold text-sky-600 dark:text-sky-400">
+                +{formatCurrency(summary.loansReceivedMinor)} ({summary.loansReceivedCount})
+              </dd>
+            </div>
+            <div className="mt-2 flex items-center justify-between gap-3">
+              <dt className="min-w-0 text-slate-600 dark:text-slate-300">
+                Loan Principal Repayments
+                {summary.loanRepaymentsFromUnusedMinor > 0 && (
+                  <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                    Unused loan {formatCurrency(summary.loanRepaymentsFromUnusedMinor)} · Other{' '}
+                    {formatCurrency(summary.loanRepaymentsFromOtherMinor)}
+                  </span>
+                )}
+              </dt>
+              <dd className="tabular-nums shrink-0 text-right font-semibold text-amber-600 dark:text-amber-400">
+                -{formatCurrency(summary.loanRepaymentsMinor)} ({summary.loanRepaymentsCount})
+              </dd>
+            </div>
+            <div className="mt-2 flex items-center justify-between gap-3">
+              <dt className="min-w-0 font-medium text-slate-800 dark:text-slate-200">
                 {reportMode === 'monthly' ? 'Monthly' : 'Annual'} Cash Flow
               </dt>
               <dd
@@ -217,12 +282,43 @@ export function ReportsView() {
                 {formatCurrency(summary.cashFlowMinor, { showSign: true })}
               </dd>
             </div>
+          </div>
+
+          <div className="border-t border-slate-100 pt-3 dark:border-slate-800">
+            <p className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+              Inventory & Liabilities (Period End)
+            </p>
+            <div className="flex items-center justify-between gap-3">
+              <dt className="min-w-0 text-slate-600 dark:text-slate-300">
+                Personal Capital in Unsold Accounts
+              </dt>
+              <dd className="tabular-nums shrink-0 text-right font-semibold text-slate-900 dark:text-slate-100">
+                {formatCurrency(summary.unsoldPersonalCapitalMinor)}
+              </dd>
+            </div>
             <div className="mt-2 flex items-center justify-between gap-3">
               <dt className="min-w-0 text-slate-600 dark:text-slate-300">
-                Unsold Inventory (Period End)
+                Borrowed Capital in Unsold Accounts
+              </dt>
+              <dd className="tabular-nums shrink-0 text-right font-semibold text-sky-600 dark:text-sky-400">
+                {formatCurrency(summary.unsoldBorrowedCapitalMinor)}
+              </dd>
+            </div>
+            <div className="mt-2 flex items-center justify-between gap-3">
+              <dt className="min-w-0 font-medium text-slate-800 dark:text-slate-200">
+                Total Unsold Inventory Cost
               </dt>
               <dd className="tabular-nums shrink-0 text-right font-semibold text-amber-600 dark:text-amber-400">
                 {formatCurrency(summary.unsoldInventoryValueMinor)} ({summary.unsoldInventoryCount})
+              </dd>
+            </div>
+            <div className="mt-2 flex items-center justify-between gap-3">
+              <dt className="min-w-0 font-medium text-slate-800 dark:text-slate-200">
+                Outstanding Debt (Period End)
+              </dt>
+              <dd className="tabular-nums shrink-0 text-right font-bold text-amber-600 dark:text-amber-400">
+                {formatCurrency(summary.outstandingDebtAsOfPeriodEndMinor)} (
+                {summary.outstandingLoansCountAsOfPeriodEnd})
               </dd>
             </div>
           </div>

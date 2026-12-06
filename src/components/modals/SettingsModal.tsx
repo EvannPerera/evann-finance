@@ -21,7 +21,16 @@ import {
 import { formatCurrency } from '../../lib/currency';
 import { formatLocalDateFull } from '../../lib/dates';
 import { resolveSyncConflict } from '../../lib/sync';
-import type { BackupPayload, CodmAccount, Expense, OtherIncome } from '../../types/finance';
+import type {
+  AccountFundingAllocation,
+  BackupPayload,
+  CodmAccount,
+  Expense,
+  Loan,
+  LoanRepayment,
+  OtherIncome,
+  SyncConflict,
+} from '../../types/finance';
 import { ConfirmDialog } from '../ConfirmDialog';
 import { KeyboardAwareModal } from './KeyboardAwareModal';
 
@@ -97,7 +106,7 @@ export function SettingsModal() {
       a.remove();
       URL.revokeObjectURL(url);
       setBackupMessage(
-        `Exported ${payload.accounts.length} accounts, ${payload.expenses.length} expenses, ${payload.otherIncomes.length} incomes.`,
+        `Exported ${payload.accounts.length} accounts, ${payload.loans?.length ?? 0} loans, ${payload.loanRepayments?.length ?? 0} repayments, ${payload.expenses.length} expenses, ${payload.otherIncomes.length} incomes.`,
       );
     } catch (err) {
       setBackupError(err instanceof Error ? err.message : 'Export failed.');
@@ -129,7 +138,7 @@ export function SettingsModal() {
       const summary = await importBackupPayload(pendingImport, activeDb);
       setPendingImport(null);
       setBackupMessage(
-        `Restored ${summary.accounts} accounts, ${summary.expenses} expenses, and ${summary.otherIncomes} incomes.`,
+        `Restored ${summary.accounts} accounts, ${summary.loans} loans, ${summary.loanRepayments} repayments, ${summary.expenses} expenses, and ${summary.otherIncomes} incomes.`,
       );
     } catch (err) {
       setPendingImport(null);
@@ -335,15 +344,41 @@ export function SettingsModal() {
                 Conflicting edits were preserved safely. Choose which version to keep:
               </p>
               <div className="space-y-2.5">
-                {syncConflicts.map((c) => {
-                  const localAmount =
-                    c.entityType === 'account'
-                      ? (c.localRecord as CodmAccount).purchaseAmountMinor
-                      : (c.localRecord as Expense | OtherIncome).amountMinor;
-                  const remoteAmount =
-                    c.entityType === 'account'
-                      ? (c.remoteRecord as CodmAccount).purchaseAmountMinor
-                      : (c.remoteRecord as Expense | OtherIncome).amountMinor;
+                {syncConflicts.map((c: SyncConflict) => {
+                  const getConflictAmount = (
+                    rec: SyncConflict['localRecord'],
+                  ): number => {
+                    if (c.entityType === 'account') {
+                      return (rec as CodmAccount).purchaseAmountMinor;
+                    }
+                    if (c.entityType === 'loan') {
+                      return (rec as Loan).principalAmountMinor;
+                    }
+                    if (
+                      c.entityType === 'loan_repayment' ||
+                      c.entityType === 'account_funding_allocation'
+                    ) {
+                      return (rec as LoanRepayment | AccountFundingAllocation).amountMinor;
+                    }
+                    return (rec as Expense | OtherIncome).amountMinor;
+                  };
+                  const getConflictLabel = (
+                    rec: SyncConflict['localRecord'],
+                  ): string => {
+                    if (c.entityType === 'loan') {
+                      return (rec as Loan).lenderName;
+                    }
+                    if (c.entityType === 'loan_repayment') {
+                      return (rec as LoanRepayment).remark || 'Loan repayment';
+                    }
+                    if (c.entityType === 'account_funding_allocation') {
+                      return 'Purchase funding allocation';
+                    }
+                    return (rec as CodmAccount | Expense | OtherIncome).remark;
+                  };
+
+                  const localAmount = getConflictAmount(c.localRecord);
+                  const remoteAmount = getConflictAmount(c.remoteRecord);
 
                   return (
                     <div
@@ -351,7 +386,7 @@ export function SettingsModal() {
                       className="rounded-xl border border-amber-500/30 bg-white p-3 text-xs dark:bg-slate-900"
                     >
                       <p className="break-words font-semibold text-slate-900 dark:text-slate-100">
-                        {c.localRecord.remark} ({c.entityType})
+                        {getConflictLabel(c.localRecord)} ({c.entityType})
                       </p>
                       <div className="mt-1.5 grid grid-cols-2 gap-2 text-[11px] text-slate-600 dark:text-slate-300">
                         <div className="min-w-0 rounded-lg bg-slate-100 p-2 dark:bg-slate-800">
@@ -456,7 +491,7 @@ export function SettingsModal() {
         title="Replace existing records?"
         description={
           pendingImport
-            ? `This backup contains ${pendingImport.accounts.length} accounts, ${pendingImport.expenses.length} expenses, and ${pendingImport.otherIncomes.length} other incomes. Restoring it will replace all current records on this device.`
+            ? `This backup contains ${pendingImport.accounts.length} accounts, ${pendingImport.loans?.length ?? 0} loans, ${pendingImport.expenses.length} expenses, and ${pendingImport.otherIncomes.length} other incomes. Restoring it will replace all current records on this device.`
             : ''
         }
         confirmLabel="Replace & Restore"

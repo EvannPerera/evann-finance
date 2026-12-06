@@ -1,12 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildLoanSummaries,
   buildUnifiedTransactions,
   calculateMonthlyComparison,
   calculateMonthlySummary,
   calculateYearlySummary,
+  getAccountFundingBreakdown,
   getAccountProfitMinor,
 } from '../lib/calculations';
-import type { CodmAccount, Expense, OtherIncome } from '../types/finance';
+import type {
+  AccountFundingAllocation,
+  CodmAccount,
+  Expense,
+  Loan,
+  LoanRepayment,
+  OtherIncome,
+} from '../types/finance';
 
 function makeLocalIso(year: number, month: number, day: number, hour = 12): string {
   return new Date(year, month - 1, day, hour, 0, 0, 0).toISOString();
@@ -17,6 +26,7 @@ function makeAccount(overrides: Partial<CodmAccount>): CodmAccount {
   return {
     id: overrides.id ?? 'acc-1',
     tradeType: overrides.tradeType ?? 'purchased',
+    fundingSource: overrides.fundingSource ?? 'personal',
     remark: overrides.remark ?? 'Mythic Account',
     purchaseAmountMinor: overrides.purchaseAmountMinor ?? 1000000, // 10,000 LKR
     purchasedAt: overrides.purchasedAt ?? now,
@@ -313,5 +323,292 @@ describe('financial calculation engine', () => {
     const ledger = buildUnifiedTransactions(accounts, expenses, incomes);
     expect(ledger.filter((t) => t.kind === 'account_resale')).toHaveLength(2);
     expect(ledger.filter((t) => t.kind === 'account_purchase')).toHaveLength(2);
+  });
+
+  it('computes loan-funded purchase, sale, partial/full repayments, cash flow, and period-end debt accurately without double-counting', () => {
+    const loan: Loan = {
+      id: 'loan-1',
+      lenderName: 'Kamal',
+      principalAmountMinor: 5_000_000, // 50,000 LKR
+      remark: 'Working capital',
+      borrowedAt: makeLocalIso(2026, 7, 1),
+      dueDate: '2026-07-15',
+      createdAt: makeLocalIso(2026, 7, 1),
+      updatedAt: makeLocalIso(2026, 7, 1),
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
+      serverVersion: null,
+    };
+
+    // Purchase 80,000 in July: 30,000 personal + 50,000 borrowed from loan-1. Sold 100,000 in Aug. Loan repaid 50,000 in Sep.
+    const account = makeAccount({
+      id: 'acc-mixed',
+      fundingSource: 'mixed',
+      remark: 'Mixed Mythic',
+      purchaseAmountMinor: 8_000_000, // 80,000 LKR
+      purchasedAt: makeLocalIso(2026, 7, 5),
+      status: 'sold',
+      sellingAmountMinor: 10_000_000, // 100,000 LKR
+      soldAt: makeLocalIso(2026, 8, 10),
+    });
+
+    const allocation: AccountFundingAllocation = {
+      id: 'alloc-1',
+      accountId: account.id,
+      loanId: loan.id,
+      amountMinor: 5_000_000,
+      createdAt: makeLocalIso(2026, 7, 5),
+      updatedAt: makeLocalIso(2026, 7, 5),
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
+      serverVersion: null,
+    };
+
+    const rep1: LoanRepayment = {
+      id: 'rep-1',
+      loanId: loan.id,
+      amountMinor: 2_000_000, // 20,000 LKR in Aug
+      unusedBorrowedMinor: 0,
+      otherFundsMinor: 2_000_000,
+      remark: 'First installment',
+      repaidAt: makeLocalIso(2026, 8, 15),
+      createdAt: makeLocalIso(2026, 8, 15),
+      updatedAt: makeLocalIso(2026, 8, 15),
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
+      serverVersion: null,
+    };
+    const rep2: LoanRepayment = {
+      id: 'rep-2',
+      loanId: loan.id,
+      amountMinor: 3_000_000, // 30,000 LKR in Sep
+      unusedBorrowedMinor: 0,
+      otherFundsMinor: 3_000_000,
+      remark: 'Final settlement',
+      repaidAt: makeLocalIso(2026, 9, 5),
+      createdAt: makeLocalIso(2026, 9, 5),
+      updatedAt: makeLocalIso(2026, 9, 5),
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
+      serverVersion: null,
+    };
+
+    const loanContext = {
+      loans: [loan],
+      repayments: [rep1, rep2],
+      allocations: [allocation],
+    };
+
+    // July: +50k loan cash, -80k purchase cash = -30k cash flow; 0 income/expense; 30k personal + 50k borrowed unsold; 50k debt
+    const jul = calculateMonthlySummary([account], [], [], 2026, 7, loanContext);
+    expect(jul.loansReceivedMinor).toBe(5_000_000);
+    expect(jul.personalFundedPurchasesMinor).toBe(3_000_000);
+    expect(jul.borrowedFundedPurchasesMinor).toBe(5_000_000);
+    expect(jul.accountInvestmentMinor).toBe(8_000_000);
+    expect(jul.netEarningsMinor).toBe(0);
+    expect(jul.cashFlowMinor).toBe(-3_000_000);
+    expect(jul.unsoldPersonalCapitalMinor).toBe(3_000_000);
+    expect(jul.unsoldBorrowedCapitalMinor).toBe(5_000_000);
+    expect(jul.unsoldInventoryValueMinor).toBe(8_000_000);
+    expect(jul.outstandingDebtAsOfPeriodEndMinor).toBe(5_000_000);
+
+    // Aug: Account sold for 100k (profit = +20k; loan NOT subtracted again!), repaid 20k -> 30k debt STILL outstanding despite sale!
+    const aug = calculateMonthlySummary([account], [], [], 2026, 8, loanContext);
+    expect(aug.codmProfitMinor).toBe(2_000_000);
+    expect(aug.netEarningsMinor).toBe(2_000_000); // Repayment is NOT an expense
+    expect(aug.loanRepaymentsMinor).toBe(2_000_000);
+    expect(aug.cashFlowMinor).toBe(8_000_000); // +100k sale - 20k repayment = +80k
+    expect(aug.unsoldInventoryValueMinor).toBe(0);
+    expect(aug.unsoldBorrowedCapitalMinor).toBe(0);
+    expect(aug.outstandingDebtAsOfPeriodEndMinor).toBe(3_000_000);
+
+    // Full year 2026: net realized profit = +20k, net cash flow = +20k, year-end debt = 0
+    const yr = calculateYearlySummary([account], [], [], 2026, loanContext);
+    expect(yr.codmProfitMinor).toBe(2_000_000);
+    expect(yr.netEarningsMinor).toBe(2_000_000);
+    expect(yr.cashFlowMinor).toBe(2_000_000);
+    expect(yr.loansReceivedMinor).toBe(5_000_000);
+    expect(yr.loanRepaymentsMinor).toBe(5_000_000);
+    expect(yr.outstandingDebtAsOfPeriodEndMinor).toBe(0);
+
+    // Loan summaries & historical funding remain preserved after sale and repayment
+    const summaries = buildLoanSummaries([loan], [rep1, rep2], [allocation], [account], '2026-07-20');
+    expect(summaries[0].status).toBe('paid');
+    expect(summaries[0].outstandingMinor).toBe(0);
+    expect(summaries[0].isOverdue).toBe(false); // paid loans are never overdue
+    expect(summaries[0].allocatedMinor).toBe(5_000_000);
+    expect(summaries[0].availableMinor).toBe(0); // repayment/sale never restores funding capacity
+
+    // Overdue detection while active/partially paid
+    const activeOverdue = buildLoanSummaries([loan], [rep1], [allocation], [account], '2026-07-20');
+    expect(activeOverdue[0].status).toBe('partially_paid');
+    expect(activeOverdue[0].outstandingMinor).toBe(3_000_000);
+    expect(activeOverdue[0].isOverdue).toBe(true);
+
+    // Account funding breakdown remains visible post-sale and post-repayment
+    const breakdown = getAccountFundingBreakdown(account, [allocation], [loan]);
+    expect(breakdown.fundingSource).toBe('mixed');
+    expect(breakdown.personalMinor).toBe(3_000_000);
+    expect(breakdown.borrowedMinor).toBe(5_000_000);
+
+    // Unified ledger includes loan_received and loan_repayment
+    const unified = buildUnifiedTransactions([account], [], [], loanContext);
+    expect(unified.filter((t) => t.kind === 'loan_received')).toHaveLength(1);
+    expect(unified.filter((t) => t.kind === 'loan_repayment')).toHaveLength(2);
+  });
+
+  it('distinguishes outstanding debt, historically allocated principal, and available funds when unused loan cash is repaid', () => {
+    const loan: Loan = {
+      id: 'loan-avail',
+      lenderName: 'Nimal',
+      principalAmountMinor: 10_000_000, // 100,000 LKR
+      remark: '',
+      borrowedAt: makeLocalIso(2026, 8, 1),
+      dueDate: null,
+      createdAt: makeLocalIso(2026, 8, 1),
+      updatedAt: makeLocalIso(2026, 8, 1),
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
+      serverVersion: null,
+    };
+
+    const soldAcc = makeAccount({
+      id: 'acc-1',
+      fundingSource: 'borrowed',
+      purchaseAmountMinor: 4_000_000, // 40,000 LKR
+      purchasedAt: makeLocalIso(2026, 8, 2),
+      status: 'sold',
+      sellingAmountMinor: 5_000_000,
+      soldAt: makeLocalIso(2026, 8, 3),
+    });
+
+    const alloc: AccountFundingAllocation = {
+      id: 'alloc-avail',
+      accountId: soldAcc.id,
+      loanId: loan.id,
+      amountMinor: 4_000_000,
+      createdAt: makeLocalIso(2026, 8, 2),
+      updatedAt: makeLocalIso(2026, 8, 2),
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
+      serverVersion: null,
+    };
+
+    // Before repayment: 40k allocated (sold does not restore), 100k outstanding, 60k available
+    const beforeRepay = buildLoanSummaries([loan], [], [alloc], [soldAcc])[0];
+    expect(beforeRepay.allocatedMinor).toBe(4_000_000);
+    expect(beforeRepay.outstandingMinor).toBe(10_000_000);
+    expect(beforeRepay.availableMinor).toBe(6_000_000);
+
+    // Repay 40k from Other Funds (e.g. account sale proceeds): 60k outstanding, 60k still unspent/available
+    const rep40kOther: LoanRepayment = {
+      id: 'rep-40k-other',
+      loanId: loan.id,
+      amountMinor: 4_000_000,
+      unusedBorrowedMinor: 0,
+      otherFundsMinor: 4_000_000,
+      remark: '',
+      repaidAt: makeLocalIso(2026, 8, 4),
+      createdAt: makeLocalIso(2026, 8, 4),
+      updatedAt: makeLocalIso(2026, 8, 4),
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
+      serverVersion: null,
+    };
+    const afterRepay40kOther = buildLoanSummaries([loan], [rep40kOther], [alloc], [soldAcc])[0];
+    expect(afterRepay40kOther.outstandingMinor).toBe(6_000_000);
+    expect(afterRepay40kOther.allocatedMinor).toBe(4_000_000);
+    expect(afterRepay40kOther.repaidFromUnusedMinor).toBe(0);
+    expect(afterRepay40kOther.repaidFromOtherMinor).toBe(4_000_000);
+    expect(afterRepay40kOther.availableMinor).toBe(6_000_000);
+
+    // Repay another 30k from Unused Borrowed funds (70k total repaid, 30k outstanding, 30k unused left)
+    const rep30kUnused: LoanRepayment = {
+      ...rep40kOther,
+      id: 'rep-30k-unused',
+      amountMinor: 3_000_000,
+      unusedBorrowedMinor: 3_000_000,
+      otherFundsMinor: 0,
+      repaidAt: makeLocalIso(2026, 8, 5),
+    };
+    const afterRepay70k = buildLoanSummaries(
+      [loan],
+      [rep40kOther, rep30kUnused],
+      [alloc],
+      [soldAcc],
+    )[0];
+    expect(afterRepay70k.outstandingMinor).toBe(3_000_000);
+    expect(afterRepay70k.allocatedMinor).toBe(4_000_000);
+    expect(afterRepay70k.repaidFromUnusedMinor).toBe(3_000_000);
+    expect(afterRepay70k.availableMinor).toBe(3_000_000);
+
+    // Allocate that remaining 30k to a second purchase:
+    // Available borrowing funds MUST become 0 (fixing the old min(principal-allocated, outstanding)=30k bug)
+    const acc2 = makeAccount({
+      id: 'acc-2',
+      fundingSource: 'borrowed',
+      purchaseAmountMinor: 3_000_000,
+      purchasedAt: makeLocalIso(2026, 8, 6),
+    });
+    const alloc2: AccountFundingAllocation = {
+      ...alloc,
+      id: 'alloc-2',
+      accountId: acc2.id,
+      amountMinor: 3_000_000,
+    };
+    const afterSecondAlloc = buildLoanSummaries(
+      [loan],
+      [rep40kOther, rep30kUnused],
+      [alloc, alloc2],
+      [soldAcc, acc2],
+    )[0];
+    expect(afterSecondAlloc.outstandingMinor).toBe(3_000_000);
+    expect(afterSecondAlloc.allocatedMinor).toBe(7_000_000);
+    expect(afterSecondAlloc.repaidFromUnusedMinor).toBe(3_000_000);
+    expect(afterSecondAlloc.availableMinor).toBe(0);
+
+    // Split repayment (e.g. 10k unused + 20k other on another loan) & period summary split
+    const repSplitFinal: LoanRepayment = {
+      ...rep40kOther,
+      id: 'rep-final',
+      amountMinor: 3_000_000,
+      unusedBorrowedMinor: 0,
+      otherFundsMinor: 3_000_000,
+      repaidAt: makeLocalIso(2026, 8, 7),
+    };
+    const afterFull = buildLoanSummaries(
+      [loan],
+      [rep40kOther, rep30kUnused, repSplitFinal],
+      [alloc, alloc2],
+      [soldAcc, acc2],
+    )[0];
+    expect(afterFull.outstandingMinor).toBe(0);
+    expect(afterFull.allocatedMinor).toBe(7_000_000);
+    expect(afterFull.repaidFromUnusedMinor).toBe(3_000_000);
+    expect(afterFull.repaidFromOtherMinor).toBe(7_000_000);
+    expect(afterFull.availableMinor).toBe(0);
+
+    const augSummary = calculateMonthlySummary([soldAcc, acc2], [], [], 2026, 8, {
+      loans: [loan],
+      repayments: [rep40kOther, rep30kUnused, repSplitFinal],
+      allocations: [alloc, alloc2],
+    });
+    expect(augSummary.loanRepaymentsMinor).toBe(10_000_000);
+    expect(augSummary.loanRepaymentsFromUnusedMinor).toBe(3_000_000);
+    expect(augSummary.loanRepaymentsFromOtherMinor).toBe(7_000_000);
   });
 });

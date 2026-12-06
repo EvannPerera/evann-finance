@@ -10,6 +10,9 @@ describe('Évann Finance UI integration', () => {
     await db.accounts.clear();
     await db.expenses.clear();
     await db.otherIncomes.clear();
+    await db.loans.clear();
+    await db.loanRepayments.clear();
+    await db.accountFundingAllocations.clear();
     await db.syncConflicts.clear();
     await db.settings.clear();
     window.localStorage.clear();
@@ -22,6 +25,9 @@ describe('Évann Finance UI integration', () => {
     // Verify local-only mode badge & dashboard quick actions
     expect(await screen.findByText('Local Only')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Buy Account/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Resell Account/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Take Loan/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Repay Loan/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Add Expense/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Add Income/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Unsold Accounts/i })).toBeInTheDocument();
@@ -146,4 +152,105 @@ describe('Évann Finance UI integration', () => {
       vi.restoreAllMocks();
     }
   });
+
+  it('supports taking an interest-free loan, mixed CODM funding, sale with independent profit, partial & full repayment, and reports breakdown', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    // 1. Take Loan (LKR 50,000 from Kamal)
+    await user.click(await screen.findByRole('button', { name: /Take Loan/i }));
+    await user.type(screen.getByLabelText('Lender Name'), 'Kamal');
+    await user.type(screen.getByLabelText('Loan Amount (LKR)'), '50000');
+    await user.type(screen.getByLabelText('Remark (Optional)'), 'CODM capital');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    // 2. Buy Account with Mixed Funds (Purchase 80,000 = 50,000 Borrowed + 30,000 Personal)
+    await user.click(screen.getByRole('button', { name: /Buy Account/i }));
+    await user.type(screen.getByLabelText('Remark'), 'Mixed Mythic DLQ');
+    await user.type(screen.getByLabelText('Purchase Amount (LKR)'), '80000');
+    await user.click(screen.getByRole('radio', { name: 'Mixed' }));
+    await user.click(screen.getByLabelText('Use loan from Kamal'));
+    await user.type(screen.getByLabelText('Allocation from Kamal (LKR)'), '50000');
+    expect(screen.getByText('LKR 30,000')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    // Dashboard shows Unsold Accounts (1), Loans & Liabilities (50,000 debt, 0 repaid)
+    await waitFor(() => {
+      expect(screen.getByText('Loans & Liabilities')).toBeInTheDocument();
+    });
+
+    // 3. Accounts view displays Mixed Funds badge and personal/borrowed split
+    await user.click(screen.getByRole('button', { name: 'Accounts' }));
+    expect(await screen.findByText('Mixed Funds')).toBeInTheDocument();
+    expect(screen.getByText(/Personal LKR 30,000 · Borrowed LKR 50,000/i)).toBeInTheDocument();
+
+    // Selling the account does NOT clear loan debt and calculates full realized profit (+20,000)
+    await user.click(screen.getByRole('button', { name: /Mark as Sold/i }));
+    await user.type(screen.getByLabelText('Selling Amount (LKR)'), '100000');
+    expect(screen.getByText('+LKR 20,000')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    // 4. Open Loans tab, verify partial repayment, full repayment shortcut, and safe delete block
+    await user.click(screen.getByRole('button', { name: 'Loans' }));
+    expect(await screen.findByText('Kamal')).toBeInTheDocument();
+    expect(screen.getByText('Active')).toBeInTheDocument();
+    expect(screen.getByText(/Mixed Mythic DLQ/i)).toBeInTheDocument();
+
+    // Deleting a referenced loan is blocked safely
+    await user.click(screen.getByRole('button', { name: 'Delete loan from Kamal' }));
+    expect(await screen.findByText('Loan has active references')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Understood' }));
+
+    // Record partial repayment (LKR 20,000, defaults to Other Funds since Kamal's borrowed principal is 100% allocated)
+    await user.click(screen.getByRole('button', { name: /^Repay$/i }));
+    expect(screen.getByText(/Other Funds selected/i)).toBeInTheDocument();
+    await user.type(screen.getByLabelText('Repayment Amount (LKR)'), '20000');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Partially Paid')).toBeInTheDocument();
+    });
+    await user.click(screen.getByRole('button', { name: /Repayments \(1\)/i }));
+    expect(await screen.findByText('Other Funds')).toBeInTheDocument();
+
+    // Complete repayment via Pay Full Balance shortcut
+    await user.click(screen.getByRole('button', { name: /^Repay$/i }));
+    await user.click(screen.getByRole('button', { name: 'Pay Full Balance' }));
+    expect(screen.getByLabelText('Repayment Amount (LKR)')).toHaveValue('30000');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Paid')).toBeInTheDocument();
+    });
+
+    // 5. Verify Reports tab includes separate purchase funding, loans, debt, and net profit/cash flow (+20,000)
+    await user.click(screen.getByRole('button', { name: 'Reports' }));
+    expect(await screen.findByText('CODM Purchases (Personal Funds)')).toBeInTheDocument();
+    expect(screen.getByText('CODM Purchases (Loan-Funded)')).toBeInTheDocument();
+    expect(screen.getByText('Loans Received (Principal)')).toBeInTheDocument();
+    expect(screen.getByText('Loan Principal Repayments')).toBeInTheDocument();
+    expect(screen.getByText('Outstanding Debt (Period End)')).toBeInTheDocument();
+  }, 15000);
+
+  it('defaults repayments to Other Funds and supports Split repayment between Unused Loan and Other Funds in UI & Reports', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole('button', { name: /Take Loan/i }));
+    await user.type(screen.getByLabelText('Lender Name'), 'Sunil');
+    await user.type(screen.getByLabelText('Loan Amount (LKR)'), '20000');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    await user.click(await screen.findByRole('button', { name: /Repay Loan/i }));
+    expect(screen.getByRole('radio', { name: 'Other Funds' })).toHaveAttribute('aria-checked', 'true');
+    await user.type(screen.getByLabelText('Repayment Amount (LKR)'), '10000');
+    await user.click(screen.getByRole('radio', { name: 'Split' }));
+    await user.type(screen.getByLabelText('From Unused Loan Funds (LKR)'), '6000');
+    expect(screen.getByText('LKR 4,000')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    await user.click(screen.getByRole('button', { name: 'Reports' }));
+    expect(await screen.findByText('Loan Principal Repayments')).toBeInTheDocument();
+    expect(screen.getByText(/Unused loan LKR 6,000 · Other LKR 4,000/i)).toBeInTheDocument();
+  }, 10000);
 });

@@ -2,6 +2,24 @@
 
 All notable changes to **Évann Finance** are documented in this file.
 
+## [1.0.3] - 2026-12-06
+
+### Added
+- **Interest-Free Loan & Investment Funding System**:
+  - Added **Take Loan** and **Repay Loan** quick actions on the Dashboard alongside a dedicated **Loans** tab showing active/partially-paid/paid status, due dates, allocated purchases, available unused funds, and expandable repayment history.
+  - Added CODM purchase funding selection (`Personal`, `Borrowed`, or `Mixed`) via `FundingAllocationFields`, supporting multiple loans funding a single purchase and a single loan funding multiple purchases while keeping loan debt independent of account sales.
+  - Added explicit repayment funding-source tracking (`Other Funds` default, `Unused Loan`, and `Split`) recording `unusedBorrowedMinor` and `otherFundsMinor` (`available = principal − allocated − repaidFromUnused`), preventing sales or ordinary repayments from restoring borrowing capacity.
+  - Extended Reports and Dashboard summaries to separate personal vs loan-funded purchases, loans received principal (excluded from income), loan principal repayments split by source (excluded from personal expenses), period-end outstanding debt, and borrowed vs personal unsold inventory.
+  - Added non-destructive Dexie `v3` and `v4` IndexedDB schema upgrades and `v3` JSON backups (rejecting older `v1`/`v2` backup overwrites while loans exist).
+
+### Security & Synchronization
+- Added Supabase Migration [`005_add_loans_and_funding.sql`](supabase/migrations/005_add_loans_and_funding.sql) (and synchronized [`001_initial_schema.sql`](supabase/migrations/001_initial_schema.sql)):
+  - Locked `public.loans`, `public.loan_repayments`, and `public.account_funding_allocations` to `SELECT`-only table privileges for `authenticated` with all mutations routed through `SECURITY DEFINER set search_path = public, pg_temp` RPCs (`sync_loan_record`, `sync_loan_repayment_record`, `sync_account_with_allocations`) enforcing `auth.uid()` ownership, `v3:` write tokens, and `expected_server_version` optimistic concurrency.
+  - Restricted loan-funded `codm_accounts` (`borrowed`/`mixed`/allocated) to `sync_account_with_allocations` via transaction-local flags (`is distinct from '1'`) while preserving full `v1.0.2` compatibility for `personal` and `resold` records.
+  - Enforced ascending `FOR UPDATE` lock ordering, immutable parent foreign keys (`loan_id`, `account_id`), chronological date constraints, `DEFERRABLE INITIALLY DEFERRED` commit-time funding consistency, and safe `ON DELETE CASCADE` cleanup when an owning `auth.users` account is deleted.
+  - Updated client sync to perform pass-ordered capacity releases, atomic account+allocation RPC sync, transient `40001`/`40P01` lock retries, and non-destructive `SyncConflict` recovery (`localAllocations` / `remoteAllocations`).
+  - Added `@electric-sql/pglite` real embedded PostgreSQL migration/RPC/RLS tests (`41/41` passing automated tests across 6 suites).
+
 ## [1.0.2] - 2026-12-05
 
 ### Added

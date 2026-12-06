@@ -17,12 +17,17 @@ import {
   setActiveDatabaseUser,
   setSetting,
 } from '../db/database';
+import { buildLoanSummaries } from '../lib/calculations';
 import { getCurrentLocalYearMonth } from '../lib/dates';
 import { getSupabaseClient, isSupabaseConfigured } from '../lib/supabase';
 import { createSupabaseSyncAdapter, runSync, type SyncRunResult } from '../lib/sync';
 import type {
+  AccountFundingAllocation,
   CodmAccount,
   Expense,
+  Loan,
+  LoanRepayment,
+  LoanSummary,
   NavTab,
   OtherIncome,
   SyncConflict,
@@ -35,12 +40,16 @@ export type ModalState =
   | null
   | { type: 'buy_account' }
   | { type: 'resell_account' }
+  | { type: 'take_loan' }
+  | { type: 'repay_loan'; loanId?: string }
   | { type: 'add_expense' }
   | { type: 'add_income' }
   | { type: 'sell_account'; account: CodmAccount }
   | { type: 'edit_account'; account: CodmAccount }
   | { type: 'edit_expense'; expense: Expense }
   | { type: 'edit_income'; income: OtherIncome }
+  | { type: 'edit_loan'; loan: Loan }
+  | { type: 'edit_repayment'; repayment: LoanRepayment }
   | { type: 'settings' };
 
 interface FinanceContextValue {
@@ -48,6 +57,10 @@ interface FinanceContextValue {
   accounts: CodmAccount[];
   expenses: Expense[];
   otherIncomes: OtherIncome[];
+  loans: Loan[];
+  loanRepayments: LoanRepayment[];
+  accountFundingAllocations: AccountFundingAllocation[];
+  loanSummaries: LoanSummary[];
   syncConflicts: SyncConflict[];
   pendingSyncCount: number;
 
@@ -59,6 +72,7 @@ interface FinanceContextValue {
   accountsFilter: AccountsFilter;
   setAccountsFilter: (filter: AccountsFilter) => void;
   openUnsoldAccounts: () => void;
+  openLoansTab: () => void;
 
   selectedYear: number;
   selectedMonth: number;
@@ -118,8 +132,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const [lastSyncResult, setLastSyncResult] = useState<SyncRunResult | null>(null);
   const syncInFlightRef = useRef(false);
   const lastAutoSyncedUserRef = useRef<string | null>(null);
-  const pendingSyncCountRef = useRef(0);
-  const syncBlockedPendingRef = useRef<number | null>(null);
+  const pendingSignatureRef = useRef('0:0');
+  const syncBlockedSignatureRef = useRef<string | null>(null);
 
   // Strictly isolate IndexedDB per authenticated user ID (or local-only scope when signed out)
   const activeDb = useMemo(() => setActiveDatabaseUser(user?.id ?? null), [user?.id]);
@@ -127,6 +141,17 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const rawAccounts = useLiveQuery(() => activeDb.accounts.toArray(), [activeDb], []);
   const rawExpenses = useLiveQuery(() => activeDb.expenses.toArray(), [activeDb], []);
   const rawIncomes = useLiveQuery(() => activeDb.otherIncomes.toArray(), [activeDb], []);
+  const rawLoans = useLiveQuery(() => activeDb.loans.toArray(), [activeDb], []);
+  const rawLoanRepayments = useLiveQuery(
+    () => activeDb.loanRepayments.toArray(),
+    [activeDb],
+    [],
+  );
+  const rawAllocations = useLiveQuery(
+    () => activeDb.accountFundingAllocations.toArray(),
+    [activeDb],
+    [],
+  );
   const syncConflicts = useLiveQuery(
     () => activeDb.syncConflicts.toArray(),
     [activeDb],
@@ -137,7 +162,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     () =>
       rawAccounts
         .filter((a) => !a.deletedAt)
-        .map((a) => ({ ...a, tradeType: a.tradeType ?? 'purchased' }))
+        .map((a) => ({
+          ...a,
+          tradeType: a.tradeType ?? 'purchased',
+          fundingSource: a.fundingSource ?? 'personal',
+        }))
         .sort((a, b) => new Date(b.purchasedAt).getTime() - new Date(a.purchasedAt).getTime()),
     [rawAccounts],
   );
@@ -158,15 +187,62 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     [rawIncomes],
   );
 
-  const pendingSyncCount = useMemo(() => {
-    const countPending = <T extends { syncStatus: string }>(arr: T[]) =>
-      arr.filter((r) => r.syncStatus === 'pending').length;
-    return countPending(rawAccounts) + countPending(rawExpenses) + countPending(rawIncomes);
-  }, [rawAccounts, rawExpenses, rawIncomes]);
+  const loans = useMemo(
+    () =>
+      rawLoans
+        .filter((l) => !l.deletedAt)
+        .sort((a, b) => new Date(b.borrowedAt).getTime() - new Date(a.borrowedAt).getTime()),
+    [rawLoans],
+  );
+
+  const loanRepayments = useMemo(
+    () =>
+      rawLoanRepayments
+        .filter((r) => !r.deletedAt)
+        .sort((a, b) => new Date(b.repaidAt).getTime() - new Date(a.repaidAt).getTime()),
+    [rawLoanRepayments],
+  );
+
+  const accountFundingAllocations = useMemo(
+    () => rawAllocations.filter((a) => !a.deletedAt),
+    [rawAllocations],
+  );
+
+  const loanSummaries = useMemo(
+    () => buildLoanSummaries(loans, loanRepayments, accountFundingAllocations, accounts),
+    [loans, loanRepayments, accountFundingAllocations, accounts],
+  );
+
+  const { pendingSyncCount, pendingSignature } = useMemo(() => {
+    const allCollections = [
+      ...rawAccounts,
+      ...rawExpenses,
+      ...rawIncomes,
+      ...rawLoans,
+      ...rawLoanRepayments,
+      ...rawAllocations,
+    ];
+    let count = 0;
+    let versionSum = 0;
+    for (const r of allCollections) {
+      if (r.syncStatus === 'pending') {
+        count += 1;
+        versionSum += r.version;
+      }
+    }
+    return { pendingSyncCount: count, pendingSignature: `${count}:${versionSum}` };
+  }, [
+    rawAccounts,
+    rawExpenses,
+    rawIncomes,
+    rawLoans,
+    rawLoanRepayments,
+    rawAllocations,
+  ]);
 
   useEffect(() => {
-    pendingSyncCountRef.current = pendingSyncCount;
-  }, [pendingSyncCount]);
+    pendingSignatureRef.current = pendingSignature;
+  }, [pendingSignature]);
 
   // Apply theme attribute & PWA status bar theme-color
   useEffect(() => {
@@ -191,7 +267,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   // Online / offline listeners
   useEffect(() => {
     const onOnline = () => {
-      syncBlockedPendingRef.current = null;
+      syncBlockedSignatureRef.current = null;
       setIsOnline(true);
     };
     const onOffline = () => setIsOnline(false);
@@ -248,6 +324,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     setActiveTab('accounts');
   }, []);
 
+  const openLoansTab = useCallback(() => {
+    setActiveTab('loans');
+  }, []);
+
   const setModal = useCallback((next: ModalState) => {
     setModalState(next);
     if (next === null) {
@@ -276,12 +356,12 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       const targetDb = setActiveDatabaseUser(user.id);
       const adapter = createSupabaseSyncAdapter(client);
       const result = await runSync(user.id, adapter, targetDb);
-      syncBlockedPendingRef.current = null;
+      syncBlockedSignatureRef.current = null;
       setLastSyncResult(result);
       setLastSyncedAt(result.syncedAt);
       await setSetting('lastSyncedAt', result.syncedAt, targetDb);
     } catch (err) {
-      syncBlockedPendingRef.current = pendingSyncCountRef.current;
+      syncBlockedSignatureRef.current = pendingSignatureRef.current;
       setSyncError(err instanceof Error ? err.message : 'Synchronization failed.');
     } finally {
       syncInFlightRef.current = false;
@@ -289,7 +369,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     }
   }, [isOnline, user]);
 
-  // Automatically sync when user signs in or network reconnects while signed in
+  // Automatically sync when user signs in or new pending edits occur (without infinite loop on failure)
   useEffect(() => {
     if (!user || !isOnline || !supabaseConfigured) {
       return;
@@ -297,14 +377,14 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     const isNewSession = lastAutoSyncedUserRef.current !== user.id;
     const hasNewPendingWork =
       pendingSyncCount > 0 &&
-      (syncBlockedPendingRef.current === null ||
-        pendingSyncCount > syncBlockedPendingRef.current);
+      (syncBlockedSignatureRef.current === null ||
+        pendingSignature !== syncBlockedSignatureRef.current);
 
     if (isNewSession || hasNewPendingWork) {
       lastAutoSyncedUserRef.current = user.id;
       void syncNow();
     }
-  }, [user, isOnline, supabaseConfigured, pendingSyncCount, syncNow]);
+  }, [user, isOnline, supabaseConfigured, pendingSyncCount, pendingSignature, syncNow]);
 
   const signIn = useCallback(async (email: string, password: string) => {
     const client = getSupabaseClient();
@@ -325,17 +405,20 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     let hasUnsyncedData = pendingSyncCount > 0 || syncConflicts.length > 0;
     if (prevUserId && !hasUnsyncedData) {
       const userDb = getDatabaseForUser(prevUserId);
-      const [accs, exps, incs, conflictsCount] = await Promise.all([
+      const [accs, exps, incs, lns, reps, allocs, conflictsCount] = await Promise.all([
         userDb.accounts.toArray(),
         userDb.expenses.toArray(),
         userDb.otherIncomes.toArray(),
+        userDb.loans.toArray(),
+        userDb.loanRepayments.toArray(),
+        userDb.accountFundingAllocations.toArray(),
         userDb.syncConflicts.count(),
       ]);
       hasUnsyncedData =
         conflictsCount > 0 ||
-        accs.some((r) => r.syncStatus !== 'synced') ||
-        exps.some((r) => r.syncStatus !== 'synced') ||
-        incs.some((r) => r.syncStatus !== 'synced');
+        [...accs, ...exps, ...incs, ...lns, ...reps, ...allocs].some(
+          (r) => r.syncStatus !== 'synced',
+        );
     }
 
     await client.auth.signOut();
@@ -352,6 +435,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     accounts,
     expenses,
     otherIncomes,
+    loans,
+    loanRepayments,
+    accountFundingAllocations,
+    loanSummaries,
     syncConflicts,
     pendingSyncCount,
     theme,
@@ -361,6 +448,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     accountsFilter,
     setAccountsFilter,
     openUnsoldAccounts,
+    openLoansTab,
     selectedYear,
     selectedMonth,
     setSelectedPeriod,

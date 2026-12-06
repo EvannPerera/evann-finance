@@ -12,13 +12,24 @@ import {
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useFinance, type AccountsFilter } from '../context/FinanceContext';
 import { deleteAccount, undoAccountSale } from '../db/database';
-import { getAccountProfitMinor, isResoldAccount } from '../lib/calculations';
+import {
+  getAccountFundingBreakdown,
+  getAccountProfitMinor,
+  isResoldAccount,
+} from '../lib/calculations';
 import { formatCurrency } from '../lib/currency';
 import { formatLocalDateTime } from '../lib/dates';
 import type { CodmAccount } from '../types/finance';
 
 export function AccountsView() {
-  const { accounts, accountsFilter, setAccountsFilter, setModal } = useFinance();
+  const {
+    accounts,
+    loans,
+    accountFundingAllocations,
+    accountsFilter,
+    setAccountsFilter,
+    setModal,
+  } = useFinance();
   const [search, setSearch] = useState('');
   const [confirmDelete, setConfirmDelete] = useState<CodmAccount | null>(null);
   const [confirmUndo, setConfirmUndo] = useState<CodmAccount | null>(null);
@@ -161,6 +172,11 @@ export function AccountsView() {
             const profitMinor = getAccountProfitMinor(acc);
             const resold = isResoldAccount(acc);
             const isSold = resold || acc.status === 'sold';
+            const funding = getAccountFundingBreakdown(
+              acc,
+              accountFundingAllocations,
+              loans,
+            );
 
             return (
               <article
@@ -186,6 +202,11 @@ export function AccountsView() {
                           }`}
                         >
                           {isSold ? 'Sold' : 'Unsold'}
+                        </span>
+                      )}
+                      {!resold && funding.fundingSource !== 'personal' && (
+                        <span className="rounded-full bg-sky-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-sky-600 dark:text-sky-400">
+                          {funding.fundingSource === 'borrowed' ? 'Borrowed' : 'Mixed Funds'}
                         </span>
                       )}
                     </div>
@@ -222,6 +243,18 @@ export function AccountsView() {
                     <span className="tabular-nums break-words font-semibold text-slate-900 dark:text-slate-100">
                       {formatCurrency(acc.purchaseAmountMinor)}
                     </span>
+                    {!resold && funding.borrowedMinor > 0 && (
+                      <span className="tabular-nums mt-0.5 block text-[11px] text-slate-500 dark:text-slate-400">
+                        Personal {formatCurrency(funding.personalMinor)} · Borrowed{' '}
+                        {formatCurrency(funding.borrowedMinor)}
+                        {funding.items.length > 0
+                          ? ` (${funding.items
+                              .map((i) => i.loan?.lenderName)
+                              .filter(Boolean)
+                              .join(', ')})`
+                          : ''}
+                      </span>
+                    )}
                   </div>
 
                   {isSold && acc.sellingAmountMinor !== null ? (

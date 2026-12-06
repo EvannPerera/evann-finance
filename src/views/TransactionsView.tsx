@@ -3,6 +3,7 @@ import {
   ArrowDownLeft,
   ArrowUpRight,
   Edit3,
+  Landmark,
   Plus,
   Repeat,
   Search,
@@ -11,19 +12,28 @@ import {
 } from 'lucide-react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useFinance } from '../context/FinanceContext';
-import { deleteAccount, deleteExpense, deleteOtherIncome } from '../db/database';
+import {
+  deleteAccount,
+  deleteExpense,
+  deleteLoan,
+  deleteLoanRepayment,
+  deleteOtherIncome,
+} from '../db/database';
 import { buildUnifiedTransactions } from '../lib/calculations';
 import { formatCurrency } from '../lib/currency';
 import { formatLocalDateTime, isInLocalMonth } from '../lib/dates';
 import type { UnifiedTransaction } from '../types/finance';
 
-type LedgerFilter = 'all' | 'expense' | 'income' | 'codm';
+type LedgerFilter = 'all' | 'codm' | 'loans' | 'expense' | 'income';
 
 export function TransactionsView() {
   const {
     accounts,
     expenses,
     otherIncomes,
+    loans,
+    loanRepayments,
+    accountFundingAllocations,
     selectedYear,
     selectedMonth,
     setModal,
@@ -33,10 +43,16 @@ export function TransactionsView() {
   const [scope, setScope] = useState<'month' | 'all_time'>('month');
   const [search, setSearch] = useState('');
   const [pendingDelete, setPendingDelete] = useState<UnifiedTransaction | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const allTransactions = useMemo(
-    () => buildUnifiedTransactions(accounts, expenses, otherIncomes),
-    [accounts, expenses, otherIncomes],
+    () =>
+      buildUnifiedTransactions(accounts, expenses, otherIncomes, {
+        loans,
+        repayments: loanRepayments,
+        allocations: accountFundingAllocations,
+      }),
+    [accounts, expenses, otherIncomes, loans, loanRepayments, accountFundingAllocations],
   );
 
   const filtered = useMemo(() => {
@@ -55,6 +71,13 @@ export function TransactionsView() {
       ) {
         return false;
       }
+      if (
+        filter === 'loans' &&
+        tx.kind !== 'loan_received' &&
+        tx.kind !== 'loan_repayment'
+      ) {
+        return false;
+      }
       if (q && !tx.remark.toLowerCase().includes(q)) return false;
       return true;
     });
@@ -66,14 +89,26 @@ export function TransactionsView() {
     () => new Map(otherIncomes.map((i) => [i.id, i])),
     [otherIncomes],
   );
+  const loanById = useMemo(() => new Map(loans.map((l) => [l.id, l])), [loans]);
+  const repaymentById = useMemo(
+    () => new Map(loanRepayments.map((r) => [r.id, r])),
+    [loanRepayments],
+  );
 
   const handleEdit = (tx: UnifiedTransaction) => {
+    setActionError(null);
     if (tx.kind === 'expense') {
       const exp = expenseById.get(tx.sourceId);
       if (exp) setModal({ type: 'edit_expense', expense: exp });
     } else if (tx.kind === 'income') {
       const inc = incomeById.get(tx.sourceId);
       if (inc) setModal({ type: 'edit_income', income: inc });
+    } else if (tx.kind === 'loan_received') {
+      const loan = loanById.get(tx.sourceId);
+      if (loan) setModal({ type: 'edit_loan', loan });
+    } else if (tx.kind === 'loan_repayment') {
+      const rep = repaymentById.get(tx.sourceId);
+      if (rep) setModal({ type: 'edit_repayment', repayment: rep });
     } else {
       const acc = accountById.get(tx.sourceId);
       if (acc) setModal({ type: 'edit_account', account: acc });
@@ -82,21 +117,32 @@ export function TransactionsView() {
 
   const handleConfirmDelete = async () => {
     if (!pendingDelete) return;
-    if (pendingDelete.kind === 'expense') {
-      await deleteExpense(pendingDelete.sourceId);
-    } else if (pendingDelete.kind === 'income') {
-      await deleteOtherIncome(pendingDelete.sourceId);
-    } else {
-      await deleteAccount(pendingDelete.sourceId);
+    setActionError(null);
+    try {
+      if (pendingDelete.kind === 'expense') {
+        await deleteExpense(pendingDelete.sourceId);
+      } else if (pendingDelete.kind === 'income') {
+        await deleteOtherIncome(pendingDelete.sourceId);
+      } else if (pendingDelete.kind === 'loan_received') {
+        await deleteLoan(pendingDelete.sourceId);
+      } else if (pendingDelete.kind === 'loan_repayment') {
+        await deleteLoanRepayment(pendingDelete.sourceId);
+      } else {
+        await deleteAccount(pendingDelete.sourceId);
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Could not delete record.');
+    } finally {
+      setPendingDelete(null);
     }
-    setPendingDelete(null);
   };
 
   const filterButtons: Array<{ id: LedgerFilter; label: string }> = [
     { id: 'all', label: 'All' },
-    { id: 'expense', label: 'Expenses' },
-    { id: 'income', label: 'Income' },
     { id: 'codm', label: 'CODM' },
+    { id: 'loans', label: 'Loans' },
+    { id: 'expense', label: 'Exp' },
+    { id: 'income', label: 'Inc' },
   ];
 
   return (
@@ -128,7 +174,7 @@ export function TransactionsView() {
 
       {/* Category & Period Controls */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="grid min-w-0 flex-1 grid-cols-4 gap-1 rounded-2xl border border-slate-200 bg-white p-1 dark:border-slate-800 dark:bg-[#111827]">
+        <div className="grid min-w-0 flex-1 grid-cols-5 gap-1 rounded-2xl border border-slate-200 bg-white p-1 dark:border-slate-800 dark:bg-[#111827]">
           {filterButtons.map((btn) => (
             <button
               key={btn.id}
@@ -155,6 +201,14 @@ export function TransactionsView() {
       </div>
 
       {/* Search */}
+      {actionError && (
+        <p
+          role="alert"
+          className="rounded-2xl bg-rose-500/10 px-4 py-2.5 text-xs font-medium text-rose-600 dark:text-rose-400"
+        >
+          {actionError}
+        </p>
+      )}
       <div className="relative">
         <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-400" />
         <input
@@ -202,7 +256,11 @@ export function TransactionsView() {
                     ? 'CODM Purchase'
                     : tx.kind === 'account_resale'
                       ? 'Resold Account'
-                      : 'CODM Sale';
+                      : tx.kind === 'loan_received'
+                        ? 'Loan Received (0%)'
+                        : tx.kind === 'loan_repayment'
+                          ? 'Loan Repayment'
+                          : 'CODM Sale';
 
             return (
               <div
@@ -214,13 +272,19 @@ export function TransactionsView() {
                     className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
                       tx.kind === 'account_resale'
                         ? 'bg-indigo-500/15 text-indigo-500'
-                        : isInflow
-                          ? 'bg-emerald-500/15 text-emerald-500'
-                          : 'bg-rose-500/15 text-rose-500'
+                        : tx.kind === 'loan_received'
+                          ? 'bg-sky-500/15 text-sky-500'
+                          : tx.kind === 'loan_repayment'
+                            ? 'bg-amber-500/15 text-amber-500'
+                            : isInflow
+                              ? 'bg-emerald-500/15 text-emerald-500'
+                              : 'bg-rose-500/15 text-rose-500'
                     }`}
                   >
                     {tx.kind === 'account_resale' ? (
                       <Repeat className="h-4 w-4" />
+                    ) : tx.kind === 'loan_received' || tx.kind === 'loan_repayment' ? (
+                      <Landmark className="h-4 w-4" />
                     ) : isInflow ? (
                       <ArrowDownLeft className="h-4 w-4" />
                     ) : (
