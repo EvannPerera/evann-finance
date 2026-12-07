@@ -10,6 +10,7 @@ import type {
   FundingSource,
   Loan,
   LoanRepayment,
+  OpeningBalance,
   TradeCashMode,
 } from '../types/finance';
 import { getActiveDatabase, type EvannFinanceDB } from './database';
@@ -467,6 +468,57 @@ function validateAccountTradeRecord(raw: unknown, index: number): AccountTrade {
   };
 }
 
+function validateOpeningBalanceRecord(raw: unknown, index: number): OpeningBalance {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error(`Invalid opening balance at index ${index}.`);
+  }
+  const r = raw as Record<string, unknown>;
+  if (!isNonEmptyString(r.id)) {
+    throw new Error(`Opening balance ${index} missing valid id.`);
+  }
+  if (typeof r.amountMinor !== 'number' || !Number.isSafeInteger(r.amountMinor)) {
+    throw new Error(`Opening balance ${index} has invalid amountMinor.`);
+  }
+  if (!isValidIso(r.effectiveAt)) {
+    throw new Error(`Opening balance ${index} has invalid effectiveAt.`);
+  }
+  let convertedFromType: 'income' | 'expense' | null = null;
+  let convertedFromId: string | null = null;
+  if (r.convertedFromType !== undefined && r.convertedFromType !== null) {
+    if (r.convertedFromType !== 'income' && r.convertedFromType !== 'expense') {
+      throw new Error(`Opening balance ${index} has invalid convertedFromType.`);
+    }
+    if (!isNonEmptyString(r.convertedFromId)) {
+      throw new Error(`Opening balance ${index} missing convertedFromId.`);
+    }
+    convertedFromType = r.convertedFromType;
+    convertedFromId = r.convertedFromId.trim();
+  } else if (r.convertedFromId !== undefined && r.convertedFromId !== null) {
+    throw new Error(`Opening balance ${index} missing convertedFromType.`);
+  }
+
+  const now = new Date().toISOString();
+  return {
+    id: r.id.trim(),
+    amountMinor: r.amountMinor,
+    effectiveAt: new Date(r.effectiveAt).toISOString(),
+    remark: typeof r.remark === 'string' ? r.remark.trim() : '',
+    operationId: isNonEmptyString(r.operationId) ? r.operationId.trim() : r.id.trim(),
+    convertedFromType,
+    convertedFromId,
+    conversionReversedAt: isValidIso(r.conversionReversedAt)
+      ? new Date(r.conversionReversedAt).toISOString()
+      : null,
+    createdAt: isValidIso(r.createdAt) ? new Date(r.createdAt).toISOString() : now,
+    updatedAt: isValidIso(r.updatedAt) ? new Date(r.updatedAt).toISOString() : now,
+    deletedAt: isValidIso(r.deletedAt) ? new Date(r.deletedAt).toISOString() : null,
+    version: typeof r.version === 'number' && r.version >= 1 ? Math.floor(r.version) : 1,
+    syncStatus: 'pending',
+    lastSyncedAt: null,
+    serverVersion: null,
+  };
+}
+
 function deduplicateById<T extends { id: string }>(items: T[]): T[] {
   const seen = new Set<string>();
   const unique: T[] = [];
@@ -482,7 +534,7 @@ function deduplicateById<T extends { id: string }>(items: T[]): T[] {
 /**
  * Validates and normalizes an imported JSON backup object.
  * Supports schemaVersion 1 (purchased-only), 2 (with reselling), 3 (with loans & funding),
- * and 4 (with account trade-ins).
+ * 4 (with account trade-ins), and 5 (with opening balances).
  */
 export function validateBackupPayload(raw: unknown): BackupPayload {
   if (!raw || typeof raw !== 'object') {
@@ -496,7 +548,8 @@ export function validateBackupPayload(raw: unknown): BackupPayload {
     obj.schemaVersion !== 1 &&
     obj.schemaVersion !== 2 &&
     obj.schemaVersion !== 3 &&
-    obj.schemaVersion !== 4
+    obj.schemaVersion !== 4 &&
+    obj.schemaVersion !== 5
   ) {
     throw new Error(`Unsupported backup schema version: ${String(obj.schemaVersion)}.`);
   }
@@ -530,8 +583,37 @@ export function validateBackupPayload(raw: unknown): BackupPayload {
     }
   }
 
-  if (obj.schemaVersion === 4 && !Array.isArray(obj.accountTrades)) {
-    throw new Error('v4 backup file is missing accountTrades.');
+  if ((obj.schemaVersion === 4 || obj.schemaVersion === 5) && !Array.isArray(obj.accountTrades)) {
+    throw new Error(`v${obj.schemaVersion} backup file is missing accountTrades.`);
+  }
+
+  if (obj.schemaVersion === 5 && !Array.isArray(obj.openingBalances)) {
+    throw new Error('v5 backup file is missing openingBalances.');
+  }
+
+  const openingBalances = Array.isArray(obj.openingBalances)
+    ? deduplicateById(
+        obj.openingBalances.map((item, idx) => validateOpeningBalanceRecord(item, idx)),
+      )
+    : [];
+
+  const activeOpeningBalances = openingBalances.filter((o) => !o.deletedAt);
+  if (activeOpeningBalances.length > 1) {
+    throw new Error('Backup file cannot contain more than one active opening balance.');
+  }
+  for (const ob of activeOpeningBalances) {
+    if (ob.convertedFromType === 'income' && ob.convertedFromId) {
+      const activeDup = otherIncomes.find((i) => !i.deletedAt && i.id === ob.convertedFromId);
+      if (activeDup) {
+        throw new Error('Backup contains both an active income record and a converted opening balance for it.');
+      }
+    }
+    if (ob.convertedFromType === 'expense' && ob.convertedFromId) {
+      const activeDup = expenses.find((e) => !e.deletedAt && e.id === ob.convertedFromId);
+      if (activeDup) {
+        throw new Error('Backup contains both an active expense record and a converted opening balance for it.');
+      }
+    }
   }
 
   const loans = Array.isArray(obj.loans)
@@ -812,25 +894,35 @@ export function validateBackupPayload(raw: unknown): BackupPayload {
     loanRepayments,
     accountFundingAllocations,
     accountTrades,
+    openingBalances,
   };
 }
 
 /**
- * Exports all active (non-deleted) records into a portable JSON backup payload (schemaVersion 4).
+ * Exports all active (non-deleted) records into a portable JSON backup payload (schemaVersion 5).
  */
 export async function exportBackupPayload(
   database: EvannFinanceDB = getActiveDatabase(),
 ): Promise<BackupPayload> {
-  const [accounts, expenses, otherIncomes, loans, loanRepayments, allocations, accountTrades] =
-    await Promise.all([
-      database.accounts.toArray(),
-      database.expenses.toArray(),
-      database.otherIncomes.toArray(),
-      database.loans.toArray(),
-      database.loanRepayments.toArray(),
-      database.accountFundingAllocations.toArray(),
-      database.accountTrades.toArray(),
-    ]);
+  const [
+    accounts,
+    expenses,
+    otherIncomes,
+    loans,
+    loanRepayments,
+    allocations,
+    accountTrades,
+    openingBalances,
+  ] = await Promise.all([
+    database.accounts.toArray(),
+    database.expenses.toArray(),
+    database.otherIncomes.toArray(),
+    database.loans.toArray(),
+    database.loanRepayments.toArray(),
+    database.accountFundingAllocations.toArray(),
+    database.accountTrades.toArray(),
+    database.openingBalances.toArray(),
+  ]);
 
   const activeAllocs = allocations.filter((al) => !al.deletedAt);
   const allocSumByAccount = new Map<string, number>();
@@ -843,7 +935,7 @@ export async function exportBackupPayload(
 
   return {
     app: 'EvannFinance',
-    schemaVersion: 4,
+    schemaVersion: 5,
     exportedAt: new Date().toISOString(),
     currency: 'LKR',
     accounts: accounts
@@ -865,6 +957,7 @@ export async function exportBackupPayload(
       }),
     expenses: expenses.filter((e) => !e.deletedAt),
     otherIncomes: otherIncomes.filter((i) => !i.deletedAt),
+    openingBalances: openingBalances.filter((o) => !o.deletedAt),
     loans: loans.filter((l) => !l.deletedAt),
     loanRepayments: loanRepayments.filter((r) => !r.deletedAt),
     accountFundingAllocations: activeAllocs,
@@ -874,7 +967,7 @@ export async function exportBackupPayload(
 
 /**
  * Atomically replaces local records with the validated backup payload.
- * Rejects older (v1/v2 without loans, or v1/v2/v3 without trades) backups if newer feature records exist locally.
+ * Rejects older backups if newer feature records (loans, trades, or opening balances) exist locally.
  */
 export async function importBackupPayload(
   rawJson: string | unknown,
@@ -883,6 +976,7 @@ export async function importBackupPayload(
   accounts: number;
   expenses: number;
   otherIncomes: number;
+  openingBalances: number;
   loans: number;
   loanRepayments: number;
   accountFundingAllocations: number;
@@ -898,6 +992,7 @@ export async function importBackupPayload(
       database.accounts,
       database.expenses,
       database.otherIncomes,
+      database.openingBalances,
       database.loans,
       database.loanRepayments,
       database.accountFundingAllocations,
@@ -905,19 +1000,21 @@ export async function importBackupPayload(
       database.syncConflicts,
     ],
     async () => {
-      if (payload.schemaVersion < 4) {
+      if (payload.schemaVersion < 5) {
         const [
           existingAccounts,
           existingLoans,
           existingRepayments,
           existingAllocs,
           existingTrades,
+          existingOpeningBalances,
         ] = await Promise.all([
           database.accounts.toArray(),
           database.loans.toArray(),
           database.loanRepayments.toArray(),
           database.accountFundingAllocations.toArray(),
           database.accountTrades.toArray(),
+          database.openingBalances.toArray(),
         ]);
 
         if (payload.schemaVersion < 3) {
@@ -936,17 +1033,25 @@ export async function importBackupPayload(
           }
         }
 
-        const hasActiveTradeRecords =
-          existingTrades.some((t) => !t.deletedAt) ||
-          existingAccounts.some(
-            (a) =>
-              !a.deletedAt &&
-              (a.tradeType === 'trade_in' || a.status === 'traded'),
-          );
+        if (payload.schemaVersion < 4) {
+          const hasActiveTradeRecords =
+            existingTrades.some((t) => !t.deletedAt) ||
+            existingAccounts.some(
+              (a) =>
+                !a.deletedAt &&
+                (a.tradeType === 'trade_in' || a.status === 'traded'),
+            );
 
-        if (hasActiveTradeRecords) {
+          if (hasActiveTradeRecords) {
+            throw new Error(
+              'This older backup does not contain account trade-in records and cannot overwrite active trade chains.',
+            );
+          }
+        }
+
+        if (existingOpeningBalances.some((o) => !o.deletedAt)) {
           throw new Error(
-            'This older backup does not contain account trade-in records and cannot overwrite active trade chains.',
+            'This older backup does not contain opening balance records and cannot overwrite an active opening balance.',
           );
         }
       }
@@ -954,6 +1059,7 @@ export async function importBackupPayload(
       await database.accounts.clear();
       await database.expenses.clear();
       await database.otherIncomes.clear();
+      await database.openingBalances.clear();
       await database.loans.clear();
       await database.loanRepayments.clear();
       await database.accountFundingAllocations.clear();
@@ -968,6 +1074,9 @@ export async function importBackupPayload(
       }
       if (payload.otherIncomes.length > 0) {
         await database.otherIncomes.bulkPut(payload.otherIncomes);
+      }
+      if (payload.openingBalances && payload.openingBalances.length > 0) {
+        await database.openingBalances.bulkPut(payload.openingBalances);
       }
       if (payload.loans && payload.loans.length > 0) {
         await database.loans.bulkPut(payload.loans);
@@ -993,6 +1102,7 @@ export async function importBackupPayload(
     accounts: payload.accounts.filter((a) => !a.deletedAt).length,
     expenses: payload.expenses.filter((e) => !e.deletedAt).length,
     otherIncomes: payload.otherIncomes.filter((i) => !i.deletedAt).length,
+    openingBalances: (payload.openingBalances ?? []).filter((o) => !o.deletedAt).length,
     loans: (payload.loans ?? []).filter((l) => !l.deletedAt).length,
     loanRepayments: (payload.loanRepayments ?? []).filter((r) => !r.deletedAt).length,
     accountFundingAllocations: (payload.accountFundingAllocations ?? []).filter(

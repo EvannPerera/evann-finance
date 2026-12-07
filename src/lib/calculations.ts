@@ -1,6 +1,7 @@
 import type {
   AccountFundingAllocation,
   AccountTrade,
+  CashBalancePosition,
   CodmAccount,
   Expense,
   FundingSource,
@@ -10,16 +11,17 @@ import type {
   LoanSummary,
   MetricDelta,
   MonthlyComparison,
+  OpeningBalance,
   OtherIncome,
   PeriodSummary,
   UnifiedTransaction,
 } from '../types/finance';
 import {
   getLocalMonthEndMs,
+  getLocalMonthStartMs,
   getLocalYearEndMs,
+  getLocalYearStartMs,
   getPreviousMonth,
-  isInLocalMonth,
-  isInLocalYear,
 } from './dates';
 
 export interface LoanCalculationContext {
@@ -27,6 +29,7 @@ export interface LoanCalculationContext {
   repayments?: LoanRepayment[];
   allocations?: AccountFundingAllocation[];
   trades?: AccountTrade[];
+  openingBalances?: OpeningBalance[];
 }
 
 export function isResoldAccount(account: Pick<CodmAccount, 'tradeType'>): boolean {
@@ -342,17 +345,43 @@ function isAccountUnsoldAsOf(account: CodmAccount, periodEndMs: number): boolean
   return soldMs > periodEndMs;
 }
 
+function parseTimestampMs(timestamp: string | null | undefined): number | null {
+  if (!timestamp) return null;
+  const ms = new Date(timestamp).getTime();
+  return Number.isNaN(ms) ? null : ms;
+}
+
+function resolveConvertedSourceExclusions(openingBalances: OpeningBalance[]): {
+  excludedIncomeIds: Set<string>;
+  excludedExpenseIds: Set<string>;
+} {
+  const excludedIncomeIds = new Set<string>();
+  const excludedExpenseIds = new Set<string>();
+  for (const ob of openingBalances) {
+    if (ob.deletedAt || !ob.convertedFromId) continue;
+    if (ob.convertedFromType === 'income') {
+      excludedIncomeIds.add(ob.convertedFromId);
+    } else if (ob.convertedFromType === 'expense') {
+      excludedExpenseIds.add(ob.convertedFromId);
+    }
+  }
+  return { excludedIncomeIds, excludedExpenseIds };
+}
+
 function summarizePeriod(
   accounts: CodmAccount[],
   expenses: Expense[],
   otherIncomes: OtherIncome[],
   loanContext: LoanCalculationContext,
-  matchesPeriod: (timestamp: string) => boolean,
+  periodStartMs: number,
   periodEndMs: number,
 ): PeriodSummary {
   const activeAccounts = accounts.filter((a) => !a.deletedAt);
-  const activeExpenses = expenses.filter((e) => !e.deletedAt);
-  const activeIncomes = otherIncomes.filter((i) => !i.deletedAt);
+  const activeOpeningBalances = (loanContext.openingBalances ?? []).filter((o) => !o.deletedAt);
+  const { excludedIncomeIds, excludedExpenseIds } =
+    resolveConvertedSourceExclusions(activeOpeningBalances);
+  const activeExpenses = expenses.filter((e) => !e.deletedAt && !excludedExpenseIds.has(e.id));
+  const activeIncomes = otherIncomes.filter((i) => !i.deletedAt && !excludedIncomeIds.has(i.id));
   const activeLoans = (loanContext.loans ?? []).filter((l) => !l.deletedAt);
   const activeLoanMap = new Map(activeLoans.map((l) => [l.id, l]));
   const activeRepayments = (loanContext.repayments ?? []).filter(
@@ -362,6 +391,26 @@ function summarizePeriod(
     (a) => !a.deletedAt && activeLoanMap.has(a.loanId),
   );
   const activeTrades = (loanContext.trades ?? []).filter((t) => !t.deletedAt);
+
+  const isInPeriod = (ts: string | null | undefined): boolean => {
+    const ms = parseTimestampMs(ts);
+    return ms !== null && ms >= periodStartMs && ms <= periodEndMs;
+  };
+  const isBeforePeriod = (ts: string | null | undefined): boolean => {
+    const ms = parseTimestampMs(ts);
+    return ms !== null && ms < periodStartMs;
+  };
+
+  let priorCarryForwardMinor = 0;
+  let openingBalanceEntryInPeriodMinor = 0;
+
+  for (const ob of activeOpeningBalances) {
+    if (isBeforePeriod(ob.effectiveAt)) {
+      priorCarryForwardMinor += ob.amountMinor;
+    } else if (isInPeriod(ob.effectiveAt)) {
+      openingBalanceEntryInPeriodMinor += ob.amountMinor;
+    }
+  }
 
   // Index borrowed allocation amounts per account and per trade (new extra borrowed cash only)
   const borrowedByAccount = new Map<string, number>();
@@ -406,12 +455,16 @@ function summarizePeriod(
   for (const acc of activeAccounts) {
     if (isResoldAccount(acc)) {
       const eventAt = acc.soldAt ?? acc.purchasedAt;
-      if (acc.sellingAmountMinor !== null && matchesPeriod(eventAt)) {
-        salesRevenueMinor += acc.sellingAmountMinor;
-        resoldSupplierCostMinor += acc.purchaseAmountMinor;
-        resoldCodmProfitMinor += acc.sellingAmountMinor - acc.purchaseAmountMinor;
-        resoldCount += 1;
-        soldCount += 1;
+      if (acc.sellingAmountMinor !== null) {
+        if (isInPeriod(eventAt)) {
+          salesRevenueMinor += acc.sellingAmountMinor;
+          resoldSupplierCostMinor += acc.purchaseAmountMinor;
+          resoldCodmProfitMinor += acc.sellingAmountMinor - acc.purchaseAmountMinor;
+          resoldCount += 1;
+          soldCount += 1;
+        } else if (isBeforePeriod(eventAt)) {
+          priorCarryForwardMinor += acc.sellingAmountMinor - acc.purchaseAmountMinor;
+        }
       }
       continue;
     }
@@ -423,15 +476,14 @@ function summarizePeriod(
       );
       const accPersonalExposure = Math.max(0, acc.purchaseAmountMinor - accBorrowedExposure);
 
-      if (
-        acc.status === 'sold' &&
-        acc.soldAt !== null &&
-        acc.sellingAmountMinor !== null &&
-        matchesPeriod(acc.soldAt)
-      ) {
-        salesRevenueMinor += acc.sellingAmountMinor;
-        tradeInSaleProfitMinor += acc.sellingAmountMinor - acc.purchaseAmountMinor;
-        soldCount += 1;
+      if (acc.status === 'sold' && acc.soldAt !== null && acc.sellingAmountMinor !== null) {
+        if (isInPeriod(acc.soldAt)) {
+          salesRevenueMinor += acc.sellingAmountMinor;
+          tradeInSaleProfitMinor += acc.sellingAmountMinor - acc.purchaseAmountMinor;
+          soldCount += 1;
+        } else if (isBeforePeriod(acc.soldAt)) {
+          priorCarryForwardMinor += acc.sellingAmountMinor;
+        }
       }
 
       if (isAccountUnsoldAsOf(acc, periodEndMs)) {
@@ -451,22 +503,23 @@ function summarizePeriod(
     );
     const accPersonalMinor = Math.max(0, acc.purchaseAmountMinor - accBorrowedMinor);
 
-    if (matchesPeriod(acc.purchasedAt)) {
+    if (isInPeriod(acc.purchasedAt)) {
       accountInvestmentMinor += acc.purchaseAmountMinor;
       personalFundedPurchasesMinor += accPersonalMinor;
       borrowedFundedPurchasesMinor += accBorrowedMinor;
       purchasedCount += 1;
+    } else if (isBeforePeriod(acc.purchasedAt)) {
+      priorCarryForwardMinor -= acc.purchaseAmountMinor;
     }
 
-    if (
-      acc.status === 'sold' &&
-      acc.soldAt !== null &&
-      acc.sellingAmountMinor !== null &&
-      matchesPeriod(acc.soldAt)
-    ) {
-      salesRevenueMinor += acc.sellingAmountMinor;
-      purchasedCodmProfitMinor += acc.sellingAmountMinor - acc.purchaseAmountMinor;
-      soldCount += 1;
+    if (acc.status === 'sold' && acc.soldAt !== null && acc.sellingAmountMinor !== null) {
+      if (isInPeriod(acc.soldAt)) {
+        salesRevenueMinor += acc.sellingAmountMinor;
+        purchasedCodmProfitMinor += acc.sellingAmountMinor - acc.purchaseAmountMinor;
+        soldCount += 1;
+      } else if (isBeforePeriod(acc.soldAt)) {
+        priorCarryForwardMinor += acc.sellingAmountMinor;
+      }
     }
 
     if (isAccountUnsoldAsOf(acc, periodEndMs)) {
@@ -478,7 +531,11 @@ function summarizePeriod(
   }
 
   for (const trade of activeTrades) {
-    if (!matchesPeriod(trade.tradedAt)) continue;
+    if (isBeforePeriod(trade.tradedAt)) {
+      priorCarryForwardMinor += trade.cashReceivedMinor - trade.cashPaidMinor;
+      continue;
+    }
+    if (!isInPeriod(trade.tradedAt)) continue;
     tradeCount += 1;
     tradeCashReceivedMinor += trade.cashReceivedMinor;
     tradeCashPaidMinor += trade.cashPaidMinor;
@@ -500,27 +557,33 @@ function summarizePeriod(
   let otherIncomeMinor = 0;
   let otherIncomeCount = 0;
   for (const inc of activeIncomes) {
-    if (matchesPeriod(inc.occurredAt)) {
+    if (isInPeriod(inc.occurredAt)) {
       otherIncomeMinor += inc.amountMinor;
       otherIncomeCount += 1;
+    } else if (isBeforePeriod(inc.occurredAt)) {
+      priorCarryForwardMinor += inc.amountMinor;
     }
   }
 
   let expensesMinor = 0;
   let expensesCount = 0;
   for (const exp of activeExpenses) {
-    if (matchesPeriod(exp.occurredAt)) {
+    if (isInPeriod(exp.occurredAt)) {
       expensesMinor += exp.amountMinor;
       expensesCount += 1;
+    } else if (isBeforePeriod(exp.occurredAt)) {
+      priorCarryForwardMinor -= exp.amountMinor;
     }
   }
 
   let loansReceivedMinor = 0;
   let loansReceivedCount = 0;
   for (const loan of activeLoans) {
-    if (matchesPeriod(loan.borrowedAt)) {
+    if (isInPeriod(loan.borrowedAt)) {
       loansReceivedMinor += loan.principalAmountMinor;
       loansReceivedCount += 1;
+    } else if (isBeforePeriod(loan.borrowedAt)) {
+      priorCarryForwardMinor += loan.principalAmountMinor;
     }
   }
 
@@ -529,12 +592,14 @@ function summarizePeriod(
   let loanRepaymentsFromOtherMinor = 0;
   let loanRepaymentsCount = 0;
   for (const rep of activeRepayments) {
-    if (matchesPeriod(rep.repaidAt)) {
+    if (isInPeriod(rep.repaidAt)) {
       const split = getRepaymentFundingSplit(rep);
       loanRepaymentsMinor += rep.amountMinor;
       loanRepaymentsFromUnusedMinor += split.unusedBorrowedMinor;
       loanRepaymentsFromOtherMinor += split.otherFundsMinor;
       loanRepaymentsCount += 1;
+    } else if (isBeforePeriod(rep.repaidAt)) {
+      priorCarryForwardMinor -= rep.amountMinor;
     }
   }
 
@@ -542,15 +607,15 @@ function summarizePeriod(
   let outstandingDebtAsOfPeriodEndMinor = 0;
   let outstandingLoansCountAsOfPeriodEnd = 0;
   for (const loan of activeLoans) {
-    const borrowedMs = new Date(loan.borrowedAt).getTime();
-    if (Number.isNaN(borrowedMs) || borrowedMs > periodEndMs) {
+    const borrowedMs = parseTimestampMs(loan.borrowedAt);
+    if (borrowedMs === null || borrowedMs > periodEndMs) {
       continue;
     }
     const repaidAsOfEnd = activeRepayments
       .filter((r) => {
         if (r.loanId !== loan.id) return false;
-        const repMs = new Date(r.repaidAt).getTime();
-        return !Number.isNaN(repMs) && repMs <= periodEndMs;
+        const repMs = parseTimestampMs(r.repaidAt);
+        return repMs !== null && repMs <= periodEndMs;
       })
       .reduce((sum, r) => sum + r.amountMinor, 0);
 
@@ -561,18 +626,19 @@ function summarizePeriod(
     }
   }
 
-  // Borrowed money is NOT income; loan repayments are NOT expenses.
+  // Borrowed money and opening balances are NOT income; loan repayments are NOT expenses.
   const netEarningsMinor = codmProfitMinor + otherIncomeMinor - expensesMinor;
-  const cashFlowMinor =
-    salesRevenueMinor +
-    otherIncomeMinor +
-    loansReceivedMinor +
-    tradeCashReceivedMinor -
-    accountInvestmentMinor -
-    resoldSupplierCostMinor -
-    tradeCashPaidMinor -
-    expensesMinor -
+  const totalCashReceivedMinor =
+    salesRevenueMinor + otherIncomeMinor + loansReceivedMinor + tradeCashReceivedMinor;
+  const totalCashSpentMinor =
+    accountInvestmentMinor +
+    expensesMinor +
+    resoldSupplierCostMinor +
+    tradeCashPaidMinor +
     loanRepaymentsMinor;
+  const cashFlowMinor = totalCashReceivedMinor - totalCashSpentMinor;
+  const openingCashBalanceMinor = priorCarryForwardMinor + openingBalanceEntryInPeriodMinor;
+  const closingCashBalanceMinor = openingCashBalanceMinor + cashFlowMinor;
 
   return {
     accountInvestmentMinor,
@@ -609,6 +675,12 @@ function summarizePeriod(
     outstandingLoansCountAsOfPeriodEnd,
     netEarningsMinor,
     cashFlowMinor,
+    priorCarryForwardMinor,
+    openingBalanceEntryInPeriodMinor,
+    openingCashBalanceMinor,
+    totalCashReceivedMinor,
+    totalCashSpentMinor,
+    closingCashBalanceMinor,
     unsoldPersonalCapitalMinor,
     unsoldBorrowedCapitalMinor,
     unsoldInventoryValueMinor,
@@ -617,7 +689,8 @@ function summarizePeriod(
 }
 
 /**
- * Calculates accurate financial summary for a specific local calendar month (1-12).
+ * Calculates accurate financial summary for a specific local calendar month (1-12),
+ * including dynamic cash balance carry-forward from all prior months and years.
  */
 export function calculateMonthlySummary(
   accounts: CodmAccount[],
@@ -632,13 +705,14 @@ export function calculateMonthlySummary(
     expenses,
     otherIncomes,
     loanContext,
-    (ts) => isInLocalMonth(ts, year, month),
+    getLocalMonthStartMs(year, month),
     getLocalMonthEndMs(year, month),
   );
 }
 
 /**
- * Calculates accurate financial summary for an entire local calendar year.
+ * Calculates accurate financial summary for an entire local calendar year,
+ * including dynamic cash balance carry-forward from prior years.
  */
 export function calculateYearlySummary(
   accounts: CodmAccount[],
@@ -652,9 +726,177 @@ export function calculateYearlySummary(
     expenses,
     otherIncomes,
     loanContext,
-    (ts) => isInLocalYear(ts, year),
+    getLocalYearStartMs(year),
     getLocalYearEndMs(year),
   );
+}
+
+/**
+ * Computes net cash flow of recorded non-opening transactions strictly before a given timestamp.
+ * Optionally excludes a specific income/expense record (e.g., when previewing its conversion).
+ */
+export function calculatePreEffectiveCashSummary(
+  accounts: CodmAccount[],
+  expenses: Expense[],
+  otherIncomes: OtherIncome[],
+  loanContext: LoanCalculationContext,
+  effectiveAtIso: string,
+  excludeSource?: { sourceType: 'income' | 'expense'; id: string } | null,
+): { priorNetCashMinor: number; priorRecordCount: number } {
+  const cutoffMs = parseTimestampMs(effectiveAtIso);
+  if (cutoffMs === null) {
+    return { priorNetCashMinor: 0, priorRecordCount: 0 };
+  }
+
+  const activeOpeningBalances = (loanContext.openingBalances ?? []).filter((o) => !o.deletedAt);
+  const { excludedIncomeIds, excludedExpenseIds } =
+    resolveConvertedSourceExclusions(activeOpeningBalances);
+  if (excludeSource?.sourceType === 'income') excludedIncomeIds.add(excludeSource.id);
+  if (excludeSource?.sourceType === 'expense') excludedExpenseIds.add(excludeSource.id);
+
+  let priorNetCashMinor = 0;
+  let priorRecordCount = 0;
+
+  for (const acc of accounts) {
+    if (acc.deletedAt) continue;
+    if (isResoldAccount(acc)) {
+      const ms = parseTimestampMs(acc.soldAt ?? acc.purchasedAt);
+      if (ms !== null && ms < cutoffMs && acc.sellingAmountMinor !== null) {
+        priorNetCashMinor += acc.sellingAmountMinor - acc.purchaseAmountMinor;
+        priorRecordCount += 1;
+      }
+      continue;
+    }
+    if (!isTradeInAccount(acc)) {
+      const purMs = parseTimestampMs(acc.purchasedAt);
+      if (purMs !== null && purMs < cutoffMs) {
+        priorNetCashMinor -= acc.purchaseAmountMinor;
+        priorRecordCount += 1;
+      }
+    }
+    if (acc.status === 'sold' && acc.sellingAmountMinor !== null) {
+      const soldMs = parseTimestampMs(acc.soldAt);
+      if (soldMs !== null && soldMs < cutoffMs) {
+        priorNetCashMinor += acc.sellingAmountMinor;
+        priorRecordCount += 1;
+      }
+    }
+  }
+
+  for (const tr of loanContext.trades ?? []) {
+    if (tr.deletedAt) continue;
+    const trMs = parseTimestampMs(tr.tradedAt);
+    if (trMs !== null && trMs < cutoffMs) {
+      priorNetCashMinor += tr.cashReceivedMinor - tr.cashPaidMinor;
+      priorRecordCount += 1;
+    }
+  }
+
+  for (const inc of otherIncomes) {
+    if (inc.deletedAt || excludedIncomeIds.has(inc.id)) continue;
+    const ms = parseTimestampMs(inc.occurredAt);
+    if (ms !== null && ms < cutoffMs) {
+      priorNetCashMinor += inc.amountMinor;
+      priorRecordCount += 1;
+    }
+  }
+
+  for (const exp of expenses) {
+    if (exp.deletedAt || excludedExpenseIds.has(exp.id)) continue;
+    const ms = parseTimestampMs(exp.occurredAt);
+    if (ms !== null && ms < cutoffMs) {
+      priorNetCashMinor -= exp.amountMinor;
+      priorRecordCount += 1;
+    }
+  }
+
+  for (const loan of loanContext.loans ?? []) {
+    if (loan.deletedAt) continue;
+    const ms = parseTimestampMs(loan.borrowedAt);
+    if (ms !== null && ms < cutoffMs) {
+      priorNetCashMinor += loan.principalAmountMinor;
+      priorRecordCount += 1;
+    }
+  }
+
+  for (const rep of loanContext.repayments ?? []) {
+    if (rep.deletedAt) continue;
+    const ms = parseTimestampMs(rep.repaidAt);
+    if (ms !== null && ms < cutoffMs) {
+      priorNetCashMinor -= rep.amountMinor;
+      priorRecordCount += 1;
+    }
+  }
+
+  return { priorNetCashMinor, priorRecordCount };
+}
+
+/**
+ * Computes current all-time Available Cash Balance and Net Financial Position
+ * directly from authoritative active financial records effective on or before `asOfMs`.
+ * Future-dated transactions (`timestamp > asOfMs`) are excluded until their effective date arrives.
+ */
+export function calculateCashBalancePosition(
+  accounts: CodmAccount[],
+  expenses: Expense[],
+  otherIncomes: OtherIncome[],
+  loanContext: LoanCalculationContext = {},
+  asOfMs: number = Date.now(),
+): CashBalancePosition {
+  const effectiveUpToNow = summarizePeriod(
+    accounts,
+    expenses,
+    otherIncomes,
+    loanContext,
+    Number.NEGATIVE_INFINITY,
+    asOfMs,
+  );
+  const futureWindow = summarizePeriod(
+    accounts,
+    expenses,
+    otherIncomes,
+    loanContext,
+    asOfMs + 1,
+    Number.POSITIVE_INFINITY,
+  );
+
+  const activeOpeningBalance =
+    (loanContext.openingBalances ?? [])
+      .filter((o) => !o.deletedAt)
+      .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())[0] ?? null;
+
+  const availableCashMinor = effectiveUpToNow.closingCashBalanceMinor;
+  const unsoldInventoryValueMinor = effectiveUpToNow.unsoldInventoryValueMinor;
+  const outstandingLoanDebtMinor = effectiveUpToNow.outstandingDebtAsOfPeriodEndMinor;
+
+  const futureOb =
+    activeOpeningBalance &&
+    (parseTimestampMs(activeOpeningBalance.effectiveAt) ?? 0) > asOfMs
+      ? activeOpeningBalance.amountMinor
+      : 0;
+  const futureScheduledNetMinor = futureWindow.cashFlowMinor + futureOb;
+  const futureScheduledCount =
+    futureWindow.purchasedCount +
+    futureWindow.soldCount +
+    futureWindow.tradeCount +
+    futureWindow.otherIncomeCount +
+    futureWindow.expensesCount +
+    futureWindow.loansReceivedCount +
+    futureWindow.loanRepaymentsCount +
+    (futureOb !== 0 ? 1 : 0);
+
+  return {
+    availableCashMinor,
+    unsoldInventoryValueMinor,
+    unsoldInventoryCount: effectiveUpToNow.unsoldInventoryCount,
+    outstandingLoanDebtMinor,
+    outstandingLoansCount: effectiveUpToNow.outstandingLoansCountAsOfPeriodEnd,
+    netFinancialPositionMinor:
+      availableCashMinor + unsoldInventoryValueMinor - outstandingLoanDebtMinor,
+    activeOpeningBalance,
+    futureScheduledCount,
+    futureScheduledNetMinor,
+  };
 }
 
 /**
@@ -732,6 +974,10 @@ export function calculateMonthlyComparison(
     codmProfit: buildDelta(currSummary.codmProfitMinor, prevSummary.codmProfitMinor),
     netEarnings: buildDelta(currSummary.netEarningsMinor, prevSummary.netEarningsMinor),
     cashFlow: buildDelta(currSummary.cashFlowMinor, prevSummary.cashFlowMinor),
+    closingCashBalance: buildDelta(
+      currSummary.closingCashBalanceMinor,
+      prevSummary.closingCashBalanceMinor,
+    ),
     expenses: buildDelta(currSummary.expensesMinor, prevSummary.expensesMinor),
     otherIncome: buildDelta(currSummary.otherIncomeMinor, prevSummary.otherIncomeMinor),
     accountInvestment: buildDelta(
@@ -743,8 +989,9 @@ export function calculateMonthlyComparison(
 }
 
 /**
- * Builds a unified chronological ledger of all financial events (account purchases, account sales,
- * account resales, loans received, loan repayments, personal expenses, and other income) sorted newest-first.
+ * Builds a unified chronological ledger of all financial events (opening balances, account purchases,
+ * account sales, account resales, account trades, loans received, loan repayments, personal expenses,
+ * and other income) sorted newest-first.
  */
 export function buildUnifiedTransactions(
   accounts: CodmAccount[],
@@ -753,11 +1000,29 @@ export function buildUnifiedTransactions(
   loanContext: LoanCalculationContext = {},
 ): UnifiedTransaction[] {
   const items: UnifiedTransaction[] = [];
+  const activeOpeningBalances = (loanContext.openingBalances ?? []).filter((o) => !o.deletedAt);
+  const { excludedIncomeIds, excludedExpenseIds } =
+    resolveConvertedSourceExclusions(activeOpeningBalances);
   const activeLoans = (loanContext.loans ?? []).filter((l) => !l.deletedAt);
   const activeLoanMap = new Map(activeLoans.map((l) => [l.id, l]));
   const activeAllocations = (loanContext.allocations ?? []).filter(
     (a) => !a.deletedAt && activeLoanMap.has(a.loanId),
   );
+
+  for (const ob of activeOpeningBalances) {
+    items.push({
+      id: `opening_balance:${ob.id}`,
+      sourceId: ob.id,
+      secondaryId: ob.convertedFromId ?? undefined,
+      kind: 'opening_balance',
+      remark: ob.remark ? ob.remark : 'Opening Balance',
+      amountMinor: Math.abs(ob.amountMinor),
+      convertedFromType: ob.convertedFromType,
+      signedCashFlowMinor: ob.amountMinor,
+      occurredAt: ob.effectiveAt,
+      syncStatus: ob.syncStatus,
+    });
+  }
 
   const borrowedByAccount = new Map<string, number>();
   for (const alloc of activeAllocations) {
@@ -898,7 +1163,7 @@ export function buildUnifiedTransactions(
   }
 
   for (const exp of expenses) {
-    if (exp.deletedAt) continue;
+    if (exp.deletedAt || excludedExpenseIds.has(exp.id)) continue;
     items.push({
       id: `expense:${exp.id}`,
       sourceId: exp.id,
@@ -912,7 +1177,7 @@ export function buildUnifiedTransactions(
   }
 
   for (const inc of otherIncomes) {
-    if (inc.deletedAt) continue;
+    if (inc.deletedAt || excludedIncomeIds.has(inc.id)) continue;
     items.push({
       id: `income:${inc.id}`,
       sourceId: inc.id,

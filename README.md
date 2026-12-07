@@ -18,7 +18,11 @@ A minimalist, local-first personal finance and CODM account trading ledger built
 ## Feature Overview
 
 - **Local-First Offline Operation**: Every record is persisted immediately in browser **IndexedDB** (`Dexie.js`). Works 100% offline with zero network dependency or mandatory cloud configuration.
-- **Dashboard & Period Switching**: Automatic monthly financial summary (`LKR` default), previous-month comparisons, compact one-tap quick actions (`Buy Account`, `Resell Account`, `Take Loan`, `Repay Loan`, `Add Expense`, `Add Income`, `Unsold Accounts`), recent activity, and month/year switching.
+- **Dashboard & Real-Time Cash Position**:
+  - Primary **Available Cash Balance** indicator showing actual remaining cash right now across every inflow and outflow, excluding future-dated entries until their effective date arrives while supporting negative balances without blocking.
+  - Immediate deduction of CODM purchases and personal expenses upon entry (independent of whether accounts have sold), automatic monthly and yearly closing cash carry-forward, and **Net Financial Position** (`Available Cash + Unsold Inventory − Outstanding Loan Debt`).
+  - **Opening Balance Management**: Signed starting cash baseline (`+ Surplus`, `0`, or `− Deficit`) with pre-effective historical summary & reconciliation helper, plus manual **Convert Existing** conversion of `Other Income` or `Expense` records with explicit **Reverse Conversion** vs permanent deletion options.
+  - Previous-month comparisons, compact one-tap quick actions (`Buy Account`, `Resell Account`, `Take Loan`, `Repay Loan`, `Add Expense`, `Add Income`, `Unsold Accounts`), recent activity, and month/year switching.
 - **CODM Account Trading, Trade-Ins & Reselling**:
   - **Purchased Accounts**: record purchases with `Remark`, `Purchase Amount`, and Funding Source (`Personal`, `Borrowed`, or `Mixed`), supporting single or multiple loans funding one purchase and one loan funding multiple purchases, `Mark as Sold`, `Undo Sale`, search, and delete confirmation.
   - **Account Trade-In Management**: trade any owned purchased or previously traded-in account via `Receive Cash`, `Pay Cash` (funded via Personal Cash, Active Borrowed Loans, or Mixed capital), or `Direct Exchange` (zero cash exchanged); supports multi-step trading chains (`trade_chain_id`, `source_trade_id`), `Trade-In` and `Traded` badges, optional estimated value tracking, expandable **Trade History** with inline trade metadata editing, eventual cash sale of owned trade-in accounts, and **Undo Last Trade** (strictly allowing reversal of only the latest active trade on a branch while protecting intermediate trades).
@@ -61,7 +65,7 @@ A minimalist, local-first personal finance and CODM account trading ledger built
 flowchart LR
   UI["React Mobile-First UI (Home / Accounts / Loans / Transactions / Reports)"]
   Calc["Financial Calculation Engine (Integer Minor Units · Local Dates)"]
-  LocalDB["IndexedDB via Dexie.js v5 (Per-User Scoped DBs)"]
+  LocalDB["IndexedDB via Dexie.js v6 (Per-User Scoped DBs)"]
   Sync["Pass-Ordered Transactional Sync Engine (RPCs · OCC · Conflict Detection)"]
   SW["Service Worker (Static App Shell · NetworkOnly for API)"]
   Supa["Supabase (Auth + PostgreSQL SELECT-Only RLS + SECURITY DEFINER RPCs)"]
@@ -77,17 +81,18 @@ flowchart LR
 
 ## Offline-First Architecture
 
-1. **Per-User Scoped Storage**: Unauthenticated usage writes to `EvannFinanceDB_local`. Signing in switches the active database to `EvannFinanceDB_user_<userId>`, preventing any cross-user data leakage on shared devices (non-destructive upgrades from v1 → v5).
+1. **Per-User Scoped Storage**: Unauthenticated usage writes to `EvannFinanceDB_local`. Signing in switches the active database to `EvannFinanceDB_user_<userId>`, preventing any cross-user data leakage on shared devices (non-destructive upgrades from v1 → v6).
 2. **Sign-Out Protection**: On sign-out, local cache is only cleared if zero `pending` or `conflict` records exist; otherwise, the user is warned via confirmation dialog and unsynchronized records remain safely preserved for their account.
-3. **Pass-Ordered Atomic Sync & Conflict Safety**: Each record carries a monotonic `version`, `serverVersion`, `updatedAt`, `deletedAt` tombstone, and `syncStatus` (`pending | synced | conflict`). Dependency-ordered passes release capacity first, sync parent loans/ledgers, invoke `sync_account_with_allocations` and atomic trade RPCs (`sync_execute_account_trade`, `sync_undo_account_trade`, `sync_update_account_trade_metadata`) with deterministic operation IDs, and flag concurrent edits in `syncConflicts` (`Keep Mine` / `Keep Cloud`) without silent overwrite.
+3. **Pass-Ordered Atomic Sync & Conflict Safety**: Each record carries a monotonic `version`, `serverVersion`, `updatedAt`, `deletedAt` tombstone, and `syncStatus` (`pending | synced | conflict`). Dependency-ordered passes release capacity first, push opening-balance deletions/reversals before active opening-balance creations/conversions (preserving interrupted replacements and post-commit retries), sync parent loans/ledgers, invoke `sync_account_with_allocations` and atomic trade/opening-balance RPCs with deterministic operation IDs, and flag concurrent edits in `syncConflicts` (requiring explicit semantic confirmation and showing the live Available Cash Effect preview for opening-balance conflicts).
 4. **Service Worker Boundary**: Workbox precaches static assets (`JS`, `CSS`, `HTML`, icons) and enforces `NetworkOnly` for `*.supabase.co` requests so authenticated API responses are never cached by the service worker.
 
 ---
 
 ## Database Architecture
 
-Supabase PostgreSQL tables defined in [`supabase/migrations/001_initial_schema.sql`](supabase/migrations/001_initial_schema.sql) (plus incremental migrations `002`–`006` in [`supabase/migrations/`](supabase/migrations)):
+Supabase PostgreSQL tables defined in [`supabase/migrations/001_initial_schema.sql`](supabase/migrations/001_initial_schema.sql) (plus incremental migrations `002`–`007` in [`supabase/migrations/`](supabase/migrations)):
 
+- `public.opening_balances` & `public.opening_balance_operations`: `opening_balances` stores a user's single active signed (`+`/`0`/`-`) baseline (`amount_minor bigint`, `effective_at`, `remark`, `operation_id`, optional `converted_from_type`/`converted_from_id`, `conversion_reversed_at`, `execution_payload`, `v5:` write token), while append-only `opening_balance_operations` (`primary key (user_id, operation_id)`) records every `create | update | convert | delete | reverse` operation permanently. Both tables are `SELECT`-only and mutate exclusively through `sync_upsert_opening_balance`, `sync_convert_to_opening_balance`, `sync_delete_opening_balance`, and `sync_reverse_opening_balance_conversion`.
 - `public.codm_accounts`: `id (uuid PK)`, `user_id (uuid FK -> auth.users)`, `trade_type ('purchased' | 'resold' | 'trade_in')`, `funding_source ('personal' | 'borrowed' | 'mixed')`, `remark`, `purchase_amount_minor (bigint >= 0)`, `purchased_at (timestamptz)`, `status ('unsold' | 'sold' | 'traded')`, `selling_amount_minor (bigint)`, `sold_at (timestamptz)`, `traded_at (timestamptz)`, `trade_chain_id (uuid)`, `source_trade_id (uuid FK -> account_trades)`, `estimated_value_minor (bigint)`, `carrying_borrowed_minor (bigint >= 0)`, `created_at`, `updated_at`, `deleted_at`, `version`, `sync_write_token` (`v2:`/`v3:`/`v4:` canonical token and legacy-client guard; loan-funded and traded/trade-in records restricted to transactional RPCs).
 - `public.account_trades`: `id (uuid PK)`, `user_id`, `outgoing_account_id`, `incoming_account_id`, `trade_chain_id`, `trade_mode ('receive_cash' | 'pay_cash' | 'even')`, `cash_delta_minor (bigint >= 0)`, `funding_source ('personal' | 'borrowed' | 'mixed')`, `outgoing_carrying_cost_minor`, `incoming_carrying_cost_minor`, `realized_profit_minor`, `remark`, `traded_at`, `operation_id`, `operation_payload`, `created_at`, `updated_at`, `deleted_at`, `version`, `sync_write_token` (SELECT-only table; mutations exclusively via `sync_execute_account_trade`, `sync_undo_account_trade`, and `sync_update_account_trade_metadata` RPCs).
 - `public.loans`: `id (uuid PK)`, `user_id`, `lender_name`, `principal_amount_minor (bigint > 0)`, `remark`, `borrowed_at`, `due_date`, `created_at`, `updated_at`, `deleted_at`, `version`, `sync_write_token` (SELECT-only table; mutations via `sync_loan_record` RPC).
@@ -109,7 +114,12 @@ All monetary values are stored and summed as **integer minor units** (`1 LKR = 1
 - **Monthly Sales Revenue & Trade Cash Received** = Sum of `sellingAmountMinor` for sold purchased/trade-in accounts and resold accounts plus cash received (`receive_cash` `cashDeltaMinor`) in the selected local month.
 - **Realized CODM Profit / Loss** = `Purchased/Traded Account Sale Profit + Immediate Trade Cash-Recovery Profit + Reselling Profit`.
 - **Net Monthly Earnings** = `Realized CODM Profit + Other Income − Personal Expenses`.
-- **Monthly Cash Flow** = `Sales Revenue + Trade Cash Received + Other Income + Loans Received − Account Purchases − Trade Extra Cash Paid − Reselling Supplier Payments − Loan Repayments − Personal Expenses`.
+- **Monthly Cash Flow & Automatic Carry-Forward**:
+  - `Monthly Cash Flow = Sales Revenue + Trade Cash Received + Other Income + Loans Received − Account Purchases − Trade Extra Cash Paid − Reselling Supplier Payments − Loan Repayments − Personal Expenses`.
+  - `Period Opening Cash = Prior Carry-Forward + Opening Balance Entries in Period`, and `Closing Cash Balance = Period Opening Cash + Monthly Cash Flow` (automatically carried forward across months and years).
+- **Real-Time Available Cash Balance & Net Financial Position**:
+  - `Available Cash Right Now = All-time Closing Cash Balance effective on or before now` (future-dated transactions excluded until their effective timestamp; negative cash balances supported cleanly).
+  - `Net Financial Position = Available Cash + Unsold Inventory − Outstanding Loan Debt`.
 - **Unsold Inventory Value** = Sum of carrying cost (`purchaseAmountMinor`) for currently un-sold and un-traded purchased or trade-in accounts as of period end (tracked separately across personal vs borrowed capital). Unsold inventory, traded intermediate accounts, and reselling records are never double-counted or treated as a realized loss.
 
 ---
@@ -160,13 +170,13 @@ npm test            # vitest run
 npm run build       # tsc -b && vite build
 ```
 
-**Verified Automated Test Results (48/48 passing across 6 suites)**:
-- `src/test/postgres-migration.test.ts` (4 tests): real embedded PostgreSQL (`@electric-sql/pglite`) verification of `v1.0.3 → v1.0.4` Migration `006` upgrade & idempotency, fresh `001` schema RLS/privilege/RPC enforcement, unique root `trade_chain_id` enforcement, immutable operation-payload replay & undone-replay rejection, legacy stale-client guard against traded/trade-in records, `unused_borrowed_minor` conservation, atomic rollbacks, OCC version checks, cross-user isolation, and `auth.users` `ON DELETE CASCADE` cleanup.
+**Verified Automated Test Results (57/57 passing across 6 suites)**:
+- `src/test/postgres-migration.test.ts` (5 tests): real embedded PostgreSQL (`@electric-sql/pglite`) verification of `v1.0.3 → v1.0.4 → v1.0.5` Migrations `006` and `007` (upgrade & idempotency), fresh `001` schema RLS/privilege/RPC enforcement, durable `opening_balance_operations` tracking & superseded history rejection, full UTC conversion source-payload verification, delete/reverse operation ID validation, stale-client guard even after permanent deletion, unique root `trade_chain_id` enforcement, `unused_borrowed_minor` conservation, atomic rollbacks, OCC version checks, cross-user isolation, and `auth.users` `ON DELETE CASCADE` cleanup.
 - `src/test/currency-dates.test.ts` (6 tests): minor-unit parsing, negative/invalid rejection, LKR formatting, local calendar grouping without UTC shift, `datetime-local` round-trips, year boundaries.
-- `src/test/calculations.test.ts` (9 tests): individual account P/L, cross-month purchase/sale accounting, reselling profit/loss, mixed loan-funded cash flows, multi-step trade carrying-cost recovery & Personal-First Cost Recovery attribution, immediate vs final realized profit, loan availability conservation with split/unused repayments, period-end unsold inventory & debt valuation, and soft-delete exclusion.
-- `src/test/database-sync.test.ts` (20 tests): IndexedDB CRUD & non-destructive upgrades (`v1 → v5`), account trade execution/undo/metadata CRUD, intermediate trade undo guards, reselling CRUD & `Undo Sale` guard, loan/repayment/funding-split persistence & chronological guards, `v1–v4` JSON backup validation/rejection guards, pass-ordered atomic trade/loan sync, offline-undo conflict `keep_remote` recovery, per-user isolation, and sign-out preservation.
+- `src/test/calculations.test.ts` (12 tests): individual account P/L, immediate purchase/expense deductions, negative cash balances, future-dated entry exclusion, monthly & yearly carry-forward, Net Financial Position, converted source exclusion/reversal, cross-month purchase/sale accounting, reselling profit/loss, mixed loan-funded cash flows, multi-step trade carrying-cost recovery & Personal-First Cost Recovery attribution, immediate vs final realized profit, loan availability conservation with split/unused repayments, period-end unsold inventory & debt valuation, and soft-delete exclusion.
+- `src/test/database-sync.test.ts` (23 tests): IndexedDB CRUD & non-destructive upgrades (`v1 → v6`), opening-balance CRUD & atomic income/expense conversion/reversal, explicit semantic-change confirmation & interrupted competing replacement recovery (simulated network drops before, between, and after commits), account trade execution/undo/metadata CRUD, intermediate trade undo guards, reselling CRUD & `Undo Sale` guard, loan/repayment/funding-split persistence & chronological guards, `v1–v5` JSON backup validation/rejection guards, pass-ordered atomic sync, per-user isolation, and sign-out preservation.
 - `src/test/responsive-modal.test.tsx` (2 tests): crisp opaque header without `backdrop-blur`, `VisualViewport` keyboard-aware modal resizing, `Save` accessibility, unsaved state preservation, body scroll lock, and listener cleanup.
-- `src/test/app.test.tsx` (7 tests): end-to-end UI buy/sell/expense, reselling flow, trade-in chain (`Receive Cash` / `Pay Cash` / `Direct Exchange`) & Trade History/Undo UI, mixed loan funding + sale + partial/full/split repayment UI & Reports breakdown, theme toggle, public signup removal verification, local-only mode without Supabase credentials, and Safari PWA instructions.
+- `src/test/app.test.tsx` (9 tests): end-to-end UI buy/sell/expense, reselling flow, immediate Available Cash deduction, negative cash balance, Opening Balance & Income/Expense conversion + Reversal UI, explicit conflict confirmation & cash effect preview UI, trade-in chain (`Receive Cash` / `Pay Cash` / `Direct Exchange`) & Trade History/Undo UI, mixed loan funding + sale + partial/full/split repayment UI & Reports breakdown, theme toggle, public signup removal verification, local-only mode without Supabase credentials, and Safari PWA instructions.
 
 ---
 

@@ -4,20 +4,24 @@ import { exportBackupPayload, importBackupPayload } from '../db/backup';
 import {
   EvannFinanceDB,
   clearUserDatabase,
+  convertRecordToOpeningBalance,
   createAccount,
   createExpense,
   createLoan,
   createLoanRepayment,
+  createOpeningBalance,
   createOtherIncome,
   createResoldAccount,
   deleteAccount,
   deleteExpense,
   deleteLoan,
   deleteLoanRepayment,
+  deleteOpeningBalance,
   deleteOtherIncome,
   executeAccountTrade,
   getDatabaseForUser,
   markAccountSold,
+  reverseOpeningBalanceConversion,
   setActiveDatabaseUser,
   undoAccountSale,
   undoAccountTrade,
@@ -26,6 +30,7 @@ import {
   updateExpense,
   updateLoan,
   updateLoanRepayment,
+  updateOpeningBalance,
   updateOtherIncome,
 } from '../db/database';
 import { computeTradeFinancials } from '../lib/calculations';
@@ -35,7 +40,14 @@ import {
   type RemoteDataset,
   type RemoteSyncAdapter,
 } from '../lib/sync';
-import type { AccountFundingAllocation, AccountTrade, CodmAccount, Expense } from '../types/finance';
+import type {
+  AccountFundingAllocation,
+  AccountTrade,
+  CodmAccount,
+  Expense,
+  OpeningBalance,
+  OtherIncome,
+} from '../types/finance';
 
 function createMemoryAdapter(initial?: Partial<RemoteDataset>): {
   adapter: RemoteSyncAdapter;
@@ -46,6 +58,7 @@ function createMemoryAdapter(initial?: Partial<RemoteDataset>): {
     accounts: [...(initial?.accounts ?? [])],
     expenses: [...(initial?.expenses ?? [])],
     otherIncomes: [...(initial?.otherIncomes ?? [])],
+    openingBalances: [...(initial?.openingBalances ?? [])],
     loans: [...(initial?.loans ?? [])],
     loanRepayments: [...(initial?.loanRepayments ?? [])],
     accountFundingAllocations: [...(initial?.accountFundingAllocations ?? [])],
@@ -68,6 +81,7 @@ function createMemoryAdapter(initial?: Partial<RemoteDataset>): {
         accounts: store.accounts.map((a) => ({ ...a })),
         expenses: store.expenses.map((e) => ({ ...e })),
         otherIncomes: store.otherIncomes.map((i) => ({ ...i })),
+        openingBalances: (store.openingBalances ?? []).map((o) => ({ ...o })),
         loans: store.loans.map((l) => ({ ...l })),
         loanRepayments: store.loanRepayments.map((r) => ({ ...r })),
         accountFundingAllocations: store.accountFundingAllocations.map((al) => ({ ...al })),
@@ -335,6 +349,223 @@ function createMemoryAdapter(initial?: Partial<RemoteDataset>): {
       upsertById(store.accounts, nextIn);
       return { trade: { ...nextTrade }, incomingAccount: { ...nextIn } };
     },
+    async upsertOpeningBalance(_userId, record) {
+      pushOrder.push(`opening_balance:${record.id}:upsert`);
+      store.openingBalances = store.openingBalances ?? [];
+      const existingByOp = store.openingBalances.find(
+        (o) => o.operationId === record.operationId,
+      );
+      if (existingByOp) {
+        if (existingByOp.deletedAt) throw new Error('Opening balance operation already deleted.');
+        return { ...existingByOp, syncStatus: 'synced', serverVersion: existingByOp.version };
+      }
+      const existing = store.openingBalances.find((o) => o.id === record.id);
+      if (existing) {
+        if (record.serverVersion !== existing.version) {
+          throw new Error(`Concurrency conflict: opening balance expected v${record.serverVersion}, server at v${existing.version}.`);
+        }
+        const next: OpeningBalance = {
+          ...existing,
+          amountMinor: record.amountMinor,
+          effectiveAt: record.effectiveAt,
+          remark: record.remark,
+          operationId: record.operationId,
+          updatedAt: record.updatedAt,
+          version: existing.version + 1,
+          syncStatus: 'synced',
+          serverVersion: existing.version + 1,
+        };
+        upsertById(store.openingBalances, next);
+        return { ...next };
+      }
+      const otherActive = store.openingBalances.find((o) => !o.deletedAt);
+      if (otherActive) {
+        throw new Error('Opening balance conflict: an active opening balance already exists.');
+      }
+      const created: OpeningBalance = {
+        ...record,
+        version: 1,
+        syncStatus: 'synced',
+        serverVersion: 1,
+      };
+      upsertById(store.openingBalances, created);
+      return { ...created };
+    },
+    async convertToOpeningBalance(_userId, { openingBalance, sourceRecord }) {
+      pushOrder.push(`opening_balance:${openingBalance.id}:convert`);
+      store.openingBalances = store.openingBalances ?? [];
+      const existingByOp = store.openingBalances.find(
+        (o) => o.operationId === openingBalance.operationId,
+      );
+      if (existingByOp) {
+        const srvSrc =
+          openingBalance.convertedFromType === 'income'
+            ? store.otherIncomes.find((i) => i.id === openingBalance.convertedFromId)
+            : store.expenses.find((e) => e.id === openingBalance.convertedFromId);
+        return {
+          openingBalance: { ...existingByOp, syncStatus: 'synced', serverVersion: existingByOp.version },
+          sourceRecord: srvSrc ? { ...srvSrc } : undefined,
+        };
+      }
+      if (store.openingBalances.some((o) => !o.deletedAt)) {
+        throw new Error('Opening balance conflict: an active opening balance already exists.');
+      }
+      const now = openingBalance.updatedAt;
+      let committedSource: OtherIncome | Expense | undefined;
+      if (openingBalance.convertedFromType === 'income') {
+        const srvInc = store.otherIncomes.find((i) => i.id === openingBalance.convertedFromId);
+        if (!srvInc) {
+          if (!sourceRecord) throw new Error('Source income record not found on server.');
+          committedSource = {
+            ...(sourceRecord as OtherIncome),
+            deletedAt: now,
+            updatedAt: now,
+            version: 2,
+            syncStatus: 'synced',
+            serverVersion: 2,
+          };
+          upsertById(store.otherIncomes, committedSource);
+        } else {
+          if (srvInc.deletedAt) throw new Error('Source income record is already deleted or converted.');
+          if ((sourceRecord?.serverVersion ?? null) !== srvInc.version) {
+            throw new Error(`Concurrency conflict: source income expected v${sourceRecord?.serverVersion}, server at v${srvInc.version}.`);
+          }
+          committedSource = {
+            ...srvInc,
+            deletedAt: now,
+            updatedAt: now,
+            version: srvInc.version + 1,
+            syncStatus: 'synced',
+            serverVersion: srvInc.version + 1,
+          };
+          upsertById(store.otherIncomes, committedSource);
+        }
+      } else {
+        const srvExp = store.expenses.find((e) => e.id === openingBalance.convertedFromId);
+        if (!srvExp) {
+          if (!sourceRecord) throw new Error('Source expense record not found on server.');
+          committedSource = {
+            ...(sourceRecord as Expense),
+            deletedAt: now,
+            updatedAt: now,
+            version: 2,
+            syncStatus: 'synced',
+            serverVersion: 2,
+          };
+          upsertById(store.expenses, committedSource);
+        } else {
+          if (srvExp.deletedAt) throw new Error('Source expense record is already deleted or converted.');
+          if ((sourceRecord?.serverVersion ?? null) !== srvExp.version) {
+            throw new Error(`Concurrency conflict: source expense expected v${sourceRecord?.serverVersion}, server at v${srvExp.version}.`);
+          }
+          committedSource = {
+            ...srvExp,
+            deletedAt: now,
+            updatedAt: now,
+            version: srvExp.version + 1,
+            syncStatus: 'synced',
+            serverVersion: srvExp.version + 1,
+          };
+          upsertById(store.expenses, committedSource);
+        }
+      }
+      const created: OpeningBalance = {
+        ...openingBalance,
+        version: 1,
+        syncStatus: 'synced',
+        serverVersion: 1,
+      };
+      upsertById(store.openingBalances, created);
+      return { openingBalance: { ...created }, sourceRecord: committedSource };
+    },
+    async deleteOpeningBalance(_userId, record) {
+      pushOrder.push(`opening_balance:${record.id}:delete`);
+      store.openingBalances = store.openingBalances ?? [];
+      const existing = store.openingBalances.find((o) => o.id === record.id);
+      if (!existing) throw new Error('Opening balance not found.');
+      if (existing.deletedAt) {
+        if (existing.operationId === record.operationId && !existing.conversionReversedAt) {
+          return { ...existing, syncStatus: 'synced', serverVersion: existing.version };
+        }
+        throw new Error(`Concurrency conflict: expected v${record.serverVersion}, server at v${existing.version}.`);
+      }
+      if (record.serverVersion !== existing.version) {
+        throw new Error(`Concurrency conflict: expected v${record.serverVersion}, server at v${existing.version}.`);
+      }
+      const deleted: OpeningBalance = {
+        ...existing,
+        deletedAt: record.deletedAt,
+        updatedAt: record.updatedAt,
+        operationId: record.operationId,
+        version: existing.version + 1,
+        syncStatus: 'synced',
+        serverVersion: existing.version + 1,
+      };
+      upsertById(store.openingBalances, deleted);
+      return { ...deleted };
+    },
+    async reverseOpeningBalanceConversion(_userId, { openingBalance }) {
+      pushOrder.push(`opening_balance:${openingBalance.id}:reverse`);
+      store.openingBalances = store.openingBalances ?? [];
+      const existing = store.openingBalances.find((o) => o.id === openingBalance.id);
+      if (!existing) throw new Error('Opening balance not found on server.');
+      if (existing.deletedAt) {
+        if (existing.conversionReversedAt && existing.operationId === openingBalance.operationId) {
+          const srvSrc =
+            existing.convertedFromType === 'income'
+              ? store.otherIncomes.find((i) => i.id === existing.convertedFromId)
+              : store.expenses.find((e) => e.id === existing.convertedFromId);
+          return {
+            openingBalance: { ...existing, syncStatus: 'synced', serverVersion: existing.version },
+            sourceRecord: srvSrc ? { ...srvSrc } : undefined,
+          };
+        }
+        if (existing.conversionReversedAt) {
+          throw new Error(`Opening balance conversion has already been reversed (server at v${existing.version}).`);
+        }
+        throw new Error('Opening balance was permanently deleted and cannot be reversed.');
+      }
+      if (openingBalance.serverVersion !== existing.version) {
+        throw new Error(`Concurrency conflict: expected v${openingBalance.serverVersion}, server at v${existing.version}.`);
+      }
+      const revAt = openingBalance.conversionReversedAt ?? openingBalance.deletedAt ?? new Date().toISOString();
+      const reversedOb: OpeningBalance = {
+        ...existing,
+        operationId: openingBalance.operationId,
+        deletedAt: revAt,
+        conversionReversedAt: revAt,
+        updatedAt: revAt,
+        version: existing.version + 1,
+        syncStatus: 'synced',
+        serverVersion: existing.version + 1,
+      };
+      let restoredSrc: OtherIncome | Expense | undefined;
+      if (existing.convertedFromType === 'income') {
+        const srv = store.otherIncomes.find((i) => i.id === existing.convertedFromId)!;
+        restoredSrc = {
+          ...srv,
+          deletedAt: null,
+          updatedAt: revAt,
+          version: srv.version + 1,
+          syncStatus: 'synced',
+          serverVersion: srv.version + 1,
+        };
+        upsertById(store.otherIncomes, restoredSrc);
+      } else {
+        const srv = store.expenses.find((e) => e.id === existing.convertedFromId)!;
+        restoredSrc = {
+          ...srv,
+          deletedAt: null,
+          updatedAt: revAt,
+          version: srv.version + 1,
+          syncStatus: 'synced',
+          serverVersion: srv.version + 1,
+        };
+        upsertById(store.expenses, restoredSrc);
+      }
+      upsertById(store.openingBalances, reversedOb);
+      return { openingBalance: { ...reversedOb }, sourceRecord: restoredSrc };
+    },
   };
 
   return { adapter, store, pushOrder };
@@ -474,6 +705,7 @@ describe('IndexedDB persistence, CRUD, backup, and sync', () => {
       accounts: 1,
       expenses: 1,
       otherIncomes: 1,
+      openingBalances: 0,
       loans: 0,
       loanRepayments: 0,
       accountFundingAllocations: 0,
@@ -682,9 +914,9 @@ describe('IndexedDB persistence, CRUD, backup, and sync', () => {
     expect(syncRes.pushedCount).toBe(1);
     expect(store.accounts[0].tradeType).toBe('resold');
 
-    // Export v4 backup and verify backwards-compatible import of v1 backup
+    // Export v5 backup and verify backwards-compatible import of v1 backup
     const v3Payload = await exportBackupPayload(testDb);
-    expect(v3Payload.schemaVersion).toBe(4);
+    expect(v3Payload.schemaVersion).toBe(5);
     expect(v3Payload.accounts[0].tradeType).toBe('resold');
     expect(v3Payload.accounts[0].fundingSource).toBe('personal');
 
@@ -967,9 +1199,9 @@ describe('IndexedDB persistence, CRUD, backup, and sync', () => {
     // Deleting loanB blocked while funding allocations reference it
     await expect(deleteLoan(loanB.id, testDb)).rejects.toThrow(/Cannot delete/i);
 
-    // v4 Backup preserves everything, while v1/v2 backup import MUST be rejected while loans exist
+    // v5 Backup preserves everything, while v1/v2 backup import MUST be rejected while loans exist
     const v3Backup = await exportBackupPayload(testDb);
-    expect(v3Backup.schemaVersion).toBe(4);
+    expect(v3Backup.schemaVersion).toBe(5);
     expect(v3Backup.loans).toHaveLength(2);
     expect(v3Backup.loanRepayments).toHaveLength(1);
     expect(v3Backup.accountFundingAllocations).toHaveLength(3);
@@ -1436,9 +1668,9 @@ describe('IndexedDB persistence, CRUD, backup, and sync', () => {
     expect(updatedMeta.notes).toBe('Clean swap + cash');
     expect((await testDb.accounts.get(hop2.incomingAccount.id))?.estimatedValueMinor).toBe(9_500_000);
 
-    // v4 Backup export/restore roundtrip & v3 downgrade guard
+    // v5 Backup export/restore roundtrip & v3 downgrade guard
     const backupV4 = await exportBackupPayload(testDb);
-    expect(backupV4.schemaVersion).toBe(4);
+    expect(backupV4.schemaVersion).toBe(5);
     expect(backupV4.accountTrades).toHaveLength(2);
 
     const v3Downgrade = { ...backupV4, schemaVersion: 3 };
@@ -1757,5 +1989,355 @@ describe('IndexedDB persistence, CRUD, backup, and sync', () => {
     expect(postResolveSync.conflictCount).toBe(0);
     expect((await testDb.accounts.get(starterAcc.id))?.status).toBe('traded');
     expect((await testDb.accounts.get(secondTrade.incomingAccount.id))?.status).toBe('sold');
+  });
+
+  it('persists opening balances, blocks duplicates, converts income/expense atomically, protects v5 backups, and syncs/resolves conflicts', async () => {
+    // Negative & positive opening balance creation + duplicate block
+    const obNeg = await createOpeningBalance(
+      { amountMinor: -500_000, effectiveAt: '2026-11-01T10:00:00Z', remark: 'Initial deficit' },
+      testDb,
+    );
+    expect(obNeg.amountMinor).toBe(-500_000);
+    await expect(
+      createOpeningBalance(
+        { amountMinor: 6_000_000, effectiveAt: '2026-11-02T10:00:00Z', remark: 'Dup' },
+        testDb,
+      ),
+    ).rejects.toThrow(/already exists/i);
+
+    const obEdited = await updateOpeningBalance(
+      { id: obNeg.id, amountMinor: 6_000_000, effectiveAt: '2026-11-01T10:00:00Z', remark: 'Updated opening' },
+      testDb,
+    );
+    expect(obEdited.amountMinor).toBe(6_000_000);
+
+    // Backup v5 export/restore & downgrade guard
+    const backupV5 = await exportBackupPayload(testDb);
+    expect(backupV5.schemaVersion).toBe(5);
+    expect(backupV5.openingBalances).toHaveLength(1);
+    await expect(importBackupPayload({ ...backupV5, schemaVersion: 4 }, testDb)).rejects.toThrow(
+      /opening balance/i,
+    );
+
+    // Deleting opening balance allows converting an existing Other Income atomically
+    await deleteOpeningBalance(obEdited.id, testDb);
+    const { adapter, store } = createMemoryAdapter();
+    await runSync('user-ob', adapter, testDb);
+
+    const prevIncome = await createOtherIncome(
+      { remark: 'Nov remaining', amountMinor: 6_000_000, occurredAt: '2026-11-30T10:00:00Z' },
+      testDb,
+    );
+    await runSync('user-ob', adapter, testDb);
+
+    const convertedOb = await convertRecordToOpeningBalance(
+      {
+        sourceType: 'income',
+        sourceId: prevIncome.id,
+        amountMinor: 6_000_000,
+        effectiveAt: '2026-11-30T10:00:00Z',
+        remark: 'Nov carry over',
+      },
+      testDb,
+    );
+    const softDeletedIncome = await testDb.otherIncomes.get(prevIncome.id);
+    expect(softDeletedIncome?.deletedAt).not.toBeNull();
+    expect(convertedOb.convertedFromType).toBe('income');
+    expect(convertedOb.convertedFromId).toBe(prevIncome.id);
+
+    // Sync atomic conversion -> server has active opening balance & soft-deleted source income with zero conflicts
+    const convSync = await runSync('user-ob', adapter, testDb);
+    expect(convSync.conflictCount).toBe(0);
+    expect(store.openingBalances?.filter((o) => !o.deletedAt)).toHaveLength(1);
+    expect(store.otherIncomes[0].deletedAt).not.toBeNull();
+
+    // Concurrent competing conversions on two offline devices -> unconfirmed resolutions rejected;
+    // confirming keep_local restores cloud source cleanly while preserving local conversion link!
+    const deviceB = new EvannFinanceDB(`EvannObB_${Math.random().toString(36).slice(2)}`);
+    await deviceB.open();
+    const expB = await createExpense(
+      { remark: 'Misclassified deficit', amountMinor: 250_000, occurredAt: '2026-11-15T10:00:00Z' },
+      deviceB,
+    );
+    await convertRecordToOpeningBalance(
+      {
+        sourceType: 'expense',
+        sourceId: expB.id,
+        amountMinor: -250_000,
+        effectiveAt: '2026-11-15T10:00:00Z',
+        remark: 'Device B opening deficit',
+      },
+      deviceB,
+    );
+    const conflictRes = await runSync('user-ob', adapter, deviceB);
+    expect(conflictRes.conflictCount).toBe(1);
+    const compConflictId = (await deviceB.syncConflicts.toArray())[0].id;
+
+    // Must reject unconfirmed keep_local, missing competingRemoteSourceAction, AND unconfirmed keep_remote!
+    await expect(
+      resolveSyncConflict(compConflictId, 'keep_local', deviceB),
+    ).rejects.toThrow(/Confirm explicitly/i);
+    await expect(
+      resolveSyncConflict(compConflictId, 'keep_local', deviceB, {
+        confirmSemanticChange: true,
+      }),
+    ).rejects.toThrow(/restore the cloud conversion/i);
+    await expect(
+      resolveSyncConflict(compConflictId, 'keep_remote', deviceB),
+    ).rejects.toThrow(/restore the original/i);
+
+    await resolveSyncConflict(compConflictId, 'keep_local', deviceB, {
+      confirmSemanticChange: true,
+      competingRemoteSourceAction: 'restore_source',
+    });
+    const finalSyncB = await runSync('user-ob', adapter, deviceB);
+    expect(finalSyncB.conflictCount).toBe(0);
+    const activeOnServer = store.openingBalances!.filter((o) => !o.deletedAt);
+    expect(activeOnServer).toHaveLength(1);
+    expect(activeOnServer[0].amountMinor).toBe(-250_000);
+    expect(activeOnServer[0].convertedFromType).toBe('expense');
+    expect(activeOnServer[0].convertedFromId).toBe(expB.id);
+    // Remote's original income was restored cleanly without silent loss!
+    expect(store.otherIncomes.find((i) => i.id === prevIncome.id)?.deletedAt).toBeNull();
+    expect(store.expenses.find((e) => e.id === expB.id)?.deletedAt).not.toBeNull();
+
+    // Now test competing conversion resolved via confirmed keep_remote -> restores expB cleanly without losing it!
+    const deviceC = new EvannFinanceDB(`EvannObC_${Math.random().toString(36).slice(2)}`);
+    await deviceC.open();
+    const incC = await createOtherIncome(
+      { remark: 'Competing remote keep test', amountMinor: 400_000, occurredAt: '2026-11-20T10:00:00Z' },
+      deviceC,
+    );
+    await convertRecordToOpeningBalance(
+      {
+        sourceType: 'income',
+        sourceId: incC.id,
+        amountMinor: 400_000,
+        effectiveAt: '2026-11-20T10:00:00Z',
+        remark: 'Device C opening',
+      },
+      deviceC,
+    );
+    const syncCConflict = await runSync('user-ob', adapter, deviceC);
+    expect(syncCConflict.conflictCount).toBe(1);
+    const compCId = (await deviceC.syncConflicts.toArray())[0].id;
+    await resolveSyncConflict(compCId, 'keep_remote', deviceC, {
+      confirmSemanticChange: true,
+    });
+    const finalSyncC = await runSync('user-ob', adapter, deviceC);
+    expect(finalSyncC.conflictCount).toBe(0);
+    expect((await deviceC.otherIncomes.get(incC.id))?.deletedAt).toBeNull();
+    expect((await deviceC.openingBalances.toArray()).filter((o) => !o.deletedAt)[0]?.id).toBe(
+      activeOnServer[0].id,
+    );
+
+    await deviceC.close();
+    await deviceC.delete();
+    await deviceB.close();
+    await deviceB.delete();
+  });
+
+  it('handles conversion reversal vs permanent deletion, and resolves source-edit and source-delete vs conversion conflicts cleanly', async () => {
+    const { adapter, store } = createMemoryAdapter();
+
+    // 1. Seed Expense 60,000 synced on server (Scenario B: mislogged Rs. 60,000 starting cash)
+    const expWrong = await createExpense(
+      { remark: 'Previous month cash mislogged', amountMinor: 6_000_000, occurredAt: '2026-11-30T10:00:00Z' },
+      testDb,
+    );
+    await runSync('user-rev', adapter, testDb);
+
+    // Convert to +60,000 opening balance
+    const convB = await convertRecordToOpeningBalance(
+      {
+        sourceType: 'expense',
+        sourceId: expWrong.id,
+        amountMinor: 6_000_000,
+        effectiveAt: '2026-11-30T10:00:00Z',
+        remark: 'Corrected opening cash',
+      },
+      testDb,
+    );
+    await runSync('user-rev', adapter, testDb);
+    expect(store.openingBalances!.filter((o) => !o.deletedAt)).toHaveLength(1);
+    expect(store.expenses[0].deletedAt).not.toBeNull();
+
+    // Explicit Reversal restores original Expense atomically without losing or duplicating it
+    const revRes = await reverseOpeningBalanceConversion(convB.id, testDb);
+    expect(revRes.restoredSourceId).toBe(expWrong.id);
+    expect((await testDb.expenses.get(expWrong.id))?.deletedAt).toBeNull();
+    expect((await testDb.openingBalances.get(convB.id))?.conversionReversedAt).not.toBeNull();
+
+    const syncAfterRev = await runSync('user-rev', adapter, testDb);
+    expect(syncAfterRev.conflictCount).toBe(0);
+    expect(store.openingBalances!.filter((o) => !o.deletedAt)).toHaveLength(0);
+    expect(store.expenses[0].deletedAt).toBeNull();
+
+    // Re-convert then delete permanently -> original Expense remains retired (not restored or lost silently)
+    const convAgain = await convertRecordToOpeningBalance(
+      {
+        sourceType: 'expense',
+        sourceId: expWrong.id,
+        amountMinor: 6_000_000,
+        effectiveAt: '2026-11-30T10:00:00Z',
+        remark: 'Re-converted opening cash',
+      },
+      testDb,
+    );
+    await runSync('user-rev', adapter, testDb);
+    await deleteOpeningBalance(convAgain.id, testDb);
+    await runSync('user-rev', adapter, testDb);
+    expect(store.openingBalances!.filter((o) => !o.deletedAt)).toHaveLength(0);
+    expect(store.expenses[0].deletedAt).not.toBeNull();
+
+    // 2. Source edit vs conversion offline conflict + keep_local recovery
+    const incLive = await createOtherIncome(
+      { remark: 'Initial pot', amountMinor: 3_000_000, occurredAt: '2026-12-01T10:00:00Z' },
+      testDb,
+    );
+    await runSync('user-rev', adapter, testDb);
+
+    // Server edits incLive remotely while local offline device converts incLive
+    store.otherIncomes = store.otherIncomes.map((i) =>
+      i.id === incLive.id ? { ...i, remark: 'Renamed remotely', version: i.version + 1 } : i,
+    );
+    await convertRecordToOpeningBalance(
+      {
+        sourceType: 'income',
+        sourceId: incLive.id,
+        amountMinor: 3_000_000,
+        effectiveAt: '2026-12-01T10:00:00Z',
+        remark: 'Local conv after remote edit',
+      },
+      testDb,
+    );
+    const editConflict = await runSync('user-rev', adapter, testDb);
+    expect(editConflict.conflictCount).toBe(1);
+    const cEdit = (await testDb.syncConflicts.toArray())[0];
+    await resolveSyncConflict(cEdit.id, 'keep_local', testDb);
+    const afterKeepLocal = await runSync('user-rev', adapter, testDb);
+    expect(afterKeepLocal.conflictCount).toBe(0);
+    expect(store.openingBalances!.filter((o) => !o.deletedAt)).toHaveLength(1);
+
+    // Reverse, then test source deletion vs conversion resolved cleanly via keep_remote (no orphan tombstone)
+    const activeOb = (await testDb.openingBalances.toArray()).find((o) => !o.deletedAt)!;
+    await reverseOpeningBalanceConversion(activeOb.id, testDb);
+    await runSync('user-rev', adapter, testDb);
+
+    store.otherIncomes = store.otherIncomes.map((i) =>
+      i.id === incLive.id
+        ? { ...i, deletedAt: '2026-12-02T10:00:00Z', version: i.version + 1 }
+        : i,
+    );
+    await convertRecordToOpeningBalance(
+      {
+        sourceType: 'income',
+        sourceId: incLive.id,
+        amountMinor: 3_000_000,
+        effectiveAt: '2026-12-01T10:00:00Z',
+        remark: 'Local conv vs remote delete',
+      },
+      testDb,
+    );
+    const delConflict = await runSync('user-rev', adapter, testDb);
+    expect(delConflict.conflictCount).toBe(1);
+    const cDel = (await testDb.syncConflicts.toArray())[0];
+    // Attempting keep_local on a remotely deleted source WITHOUT confirmation must fail (cannot silently turn into cash injection)
+    await expect(resolveSyncConflict(cDel.id, 'keep_local', testDb)).rejects.toThrow(
+      /standalone Opening Balance/i,
+    );
+    await resolveSyncConflict(cDel.id, 'keep_remote', testDb);
+    const afterKeepRemote = await runSync('user-rev', adapter, testDb);
+    expect(afterKeepRemote.conflictCount).toBe(0);
+    expect(store.openingBalances!.filter((o) => !o.deletedAt)).toHaveLength(0);
+    expect((await testDb.openingBalances.toArray()).filter((o) => !o.deletedAt)).toHaveLength(0);
+    expect((await testDb.otherIncomes.get(incLive.id))?.deletedAt).not.toBeNull();
+  });
+
+  it('recovers safely when a competing opening balance replacement is interrupted before, between, or after commits', async () => {
+    const { adapter, store } = createMemoryAdapter();
+
+    // Seed cloud with converted OB_A from incA
+    const deviceA = new EvannFinanceDB(`EvannRepA_${Math.random().toString(36).slice(2)}`);
+    await deviceA.open();
+    const incA = await createOtherIncome(
+      { remark: 'Cloud Nov cash', amountMinor: 6_000_000, occurredAt: '2026-11-28T10:00:00Z' },
+      deviceA,
+    );
+    const obA = await convertRecordToOpeningBalance(
+      {
+        sourceType: 'income',
+        sourceId: incA.id,
+        amountMinor: 6_000_000,
+        effectiveAt: '2026-11-28T10:00:00Z',
+        remark: 'Cloud OB_A',
+      },
+      deviceA,
+    );
+    await runSync('user-int', adapter, deviceA);
+
+    // Offline Device B converts expB -> obB
+    const expB = await createExpense(
+      { remark: 'Local mislogged 20k', amountMinor: 2_000_000, occurredAt: '2026-11-29T10:00:00Z' },
+      testDb,
+    );
+    const obB = await convertRecordToOpeningBalance(
+      {
+        sourceType: 'expense',
+        sourceId: expB.id,
+        amountMinor: 2_000_000,
+        effectiveAt: '2026-11-29T10:00:00Z',
+        remark: 'Local OB_B',
+      },
+      testDb,
+    );
+    const cRes = await runSync('user-int', adapter, testDb);
+    expect(cRes.conflictCount).toBe(1);
+
+    await resolveSyncConflict(`opening_balance:${obB.id}`, 'keep_local', testDb, {
+      confirmSemanticChange: true,
+      competingRemoteSourceAction: 'restore_source',
+    });
+
+    // Failure 1: Network drops BEFORE OB_A reversal executes -> OB_B must NOT push prematurely or raise fake SyncConflict!
+    const origReverse = adapter.reverseOpeningBalanceConversion!;
+    adapter.reverseOpeningBalanceConversion = async () => {
+      throw new Error('Network error: connection dropped');
+    };
+    await expect(runSync('user-int', adapter, testDb)).rejects.toThrow(/Network error/i);
+    expect(await testDb.syncConflicts.count()).toBe(0);
+    expect(store.openingBalances!.filter((o) => !o.deletedAt).map((o) => o.id)).toEqual([obA.id]);
+
+    // Failure 2: OB_A reversal COMMITS on server, then network drops BEFORE OB_B conversion commits!
+    adapter.reverseOpeningBalanceConversion = origReverse;
+    const origConvert = adapter.convertToOpeningBalance!;
+    adapter.convertToOpeningBalance = async () => {
+      throw new Error('Network error: interrupted between OB_A reverse and OB_B convert');
+    };
+    await expect(runSync('user-int', adapter, testDb)).rejects.toThrow(/interrupted/i);
+    expect(await testDb.syncConflicts.count()).toBe(0);
+    // OB_A already cleanly reversed and incA restored on server; OB_B still pending locally
+    expect(store.otherIncomes.find((i) => i.id === incA.id)?.deletedAt).toBeNull();
+    expect(store.openingBalances!.filter((o) => !o.deletedAt)).toHaveLength(0);
+    expect((await testDb.openingBalances.get(obB.id))?.syncStatus).toBe('pending');
+
+    // Failure 3: Post-commit network drop on OB_B (server commits OB_B, response lost before local save)
+    adapter.convertToOpeningBalance = async (uid, params) => {
+      await origConvert(uid, params);
+      throw new Error('Network error: post-commit timeout');
+    };
+    await expect(runSync('user-int', adapter, testDb)).rejects.toThrow(/post-commit timeout/i);
+    expect(store.openingBalances!.filter((o) => !o.deletedAt).map((o) => o.id)).toEqual([obB.id]);
+
+    // Final retry with healthy network -> reconciles OB_B idempotently via operationId with 0 errors and 0 conflicts!
+    adapter.convertToOpeningBalance = origConvert;
+    const finalRes = await runSync('user-int', adapter, testDb);
+    expect(finalRes.conflictCount).toBe(0);
+    expect(store.openingBalances!.filter((o) => !o.deletedAt).map((o) => o.id)).toEqual([obB.id]);
+    expect(store.expenses.find((e) => e.id === expB.id)?.deletedAt).not.toBeNull();
+    expect(store.otherIncomes.find((i) => i.id === incA.id)?.deletedAt).toBeNull();
+
+    await deviceA.close();
+    await deviceA.delete();
   });
 });

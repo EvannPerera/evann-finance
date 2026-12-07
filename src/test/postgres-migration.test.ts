@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import MIGRATION_001 from '../../supabase/migrations/001_initial_schema.sql?raw';
 import MIGRATION_005 from '../../supabase/migrations/005_add_loans_and_funding.sql?raw';
 import MIGRATION_006 from '../../supabase/migrations/006_add_account_trades.sql?raw';
+import MIGRATION_007 from '../../supabase/migrations/007_add_opening_balances.sql?raw';
 
 const USER_A = '11111111-1111-4111-8111-111111111111';
 const USER_B = '22222222-2222-4222-8222-222222222222';
@@ -1777,6 +1778,451 @@ describe('PostgreSQL real schema, migration 005, RPC-only security & unused-borr
       `select to_regclass('public.account_trades') is not null as exists`,
     );
     expect(hasTradesTable.rows[0].exists).toBe(true);
+    const hasObTable = await freshDb.query<{ exists: boolean }>(
+      `select to_regclass('public.opening_balances') is not null as exists`,
+    );
+    expect(hasObTable.rows[0].exists).toBe(true);
     await freshDb.close();
+  });
+
+  it('upgrades via Migration 007 (idempotently), enforces opening_balances RPC security, atomic conversion, stale-client guard, OCC, and cascade delete', async () => {
+    const db = new PGlite({ extensions: { pgcrypto } });
+    await createSupabaseAuthShim(db);
+    await db.exec(V102_BASE_SCHEMA);
+    await db.exec(`
+      create policy "other_incomes_select_own" on public.other_incomes for select to authenticated using (auth.uid() = user_id);
+      create policy "other_incomes_insert_own" on public.other_incomes for insert to authenticated with check (auth.uid() = user_id);
+      create policy "other_incomes_update_own" on public.other_incomes for update to authenticated using (auth.uid() = user_id) with check (auth.uid() = user_id);
+      create policy "expenses_select_own" on public.expenses for select to authenticated using (auth.uid() = user_id);
+      create policy "expenses_insert_own" on public.expenses for insert to authenticated with check (auth.uid() = user_id);
+      create policy "expenses_update_own" on public.expenses for update to authenticated using (auth.uid() = user_id) with check (auth.uid() = user_id);
+    `);
+    await db.exec(MIGRATION_005);
+    await db.exec(MIGRATION_006);
+    await db.exec(MIGRATION_007);
+    // Idempotent re-run must succeed cleanly
+    await db.exec(MIGRATION_007);
+
+    // Anon and direct authenticated INSERT/UPDATE/DELETE on opening_balances MUST be rejected
+    await expect(
+      asRole(db, 'anon', null, (tx) => tx.query(`select * from public.opening_balances`)),
+    ).rejects.toThrow();
+
+    const obA = 'aaaa0007-0001-4000-8000-000000000001';
+    const opA = 'aaaa0007-0001-4000-8000-000000000002';
+    const obDup = 'aaaa0007-0001-4000-8000-000000000003';
+    const opDup = 'aaaa0007-0001-4000-8000-000000000004';
+    const incA = 'aaaa0007-0001-4000-8000-000000000005';
+    const obConv = 'aaaa0007-0001-4000-8000-000000000006';
+    const opConv = 'aaaa0007-0001-4000-8000-000000000007';
+    const obB = 'bbbb0007-0001-4000-8000-000000000001';
+    const opB = 'bbbb0007-0001-4000-8000-000000000002';
+
+    await expect(
+      asRole(db, 'authenticated', USER_A, (tx) =>
+        tx.query(
+          `insert into public.opening_balances (id, user_id, amount_minor, effective_at, operation_id)
+           values ($1, $2, 6000000, now(), $3)`,
+          [obA, USER_A, opA],
+        ),
+      ),
+    ).rejects.toThrow();
+
+    // Upsert negative opening balance cleanly, then verify idempotent replay + OCC
+    await asRole(db, 'authenticated', USER_A, (tx) =>
+      tx.query(
+        `select public.sync_upsert_opening_balance($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [obA, -500_000, '2026-11-01T10:00:00Z', 'Initial deficit', opA, '2026-11-01T10:00:00Z', '2026-11-01T10:00:00Z', null],
+      ),
+    );
+
+    const replay = await asRole(db, 'authenticated', USER_A, (tx) =>
+      tx.query<{ res: { reconciled: boolean; already_applied: boolean } }>(
+        `select public.sync_upsert_opening_balance($1,$2,$3,$4,$5,$6,$7,$8) as res`,
+        [obA, -500_000, '2026-11-01T10:00:00Z', 'Initial deficit', opA, '2026-11-01T10:00:00Z', '2026-11-01T10:00:00Z', null],
+      ),
+    );
+    expect(replay.rows[0].res.reconciled).toBe(true);
+
+    // Altered payload under same operation_id MUST fail
+    await expect(
+      asRole(db, 'authenticated', USER_A, (tx) =>
+        tx.query(
+          `select public.sync_upsert_opening_balance($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [obA, 999_999, '2026-11-01T10:00:00Z', 'Tampered', opA, '2026-11-01T10:00:00Z', '2026-11-01T10:00:00Z', null],
+        ),
+      ),
+    ).rejects.toThrow(/Idempotency conflict/i);
+
+    // Duplicate second active opening balance for USER_A MUST be rejected
+    await expect(
+      asRole(db, 'authenticated', USER_A, (tx) =>
+        tx.query(
+          `select public.sync_upsert_opening_balance($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [obDup, 100_000, '2026-11-02T10:00:00Z', 'Second active', opDup, '2026-11-02T10:00:00Z', '2026-11-02T10:00:00Z', null],
+        ),
+      ),
+    ).rejects.toThrow(/already exists/i);
+
+    // Stale OCC update rejected, valid OCC update succeeds, and durable operation log keeps opA & opEdit!
+    await expect(
+      asRole(db, 'authenticated', USER_A, (tx) =>
+        tx.query(
+          `select public.sync_upsert_opening_balance($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [obA, 6_000_000, '2026-11-01T10:00:00Z', 'Fix', opDup, '2026-11-01T10:00:00Z', '2026-11-03T10:00:00Z', 99],
+        ),
+      ),
+    ).rejects.toThrow(/Concurrency conflict/i);
+
+    const opEdit1 = 'aaaa0007-0001-4000-8000-000000000101';
+    const updOk = await asRole(db, 'authenticated', USER_A, (tx) =>
+      tx.query<{ res: { opening_balance: { version: number; amount_minor: number } } }>(
+        `select public.sync_upsert_opening_balance($1,$2,$3,$4,$5,$6,$7,$8) as res`,
+        [obA, -250_000, '2026-11-01T10:00:00Z', 'Adjusted deficit', opEdit1, '2026-11-01T10:00:00Z', '2026-11-03T10:00:00Z', 1],
+      ),
+    );
+    expect(updOk.rows[0].res.opening_balance.version).toBe(2);
+
+    // Latest opEdit1 replay using UTC+05:30 equivalent effective_at reconciles cleanly!
+    const editReplay = await asRole(db, 'authenticated', USER_A, (tx) =>
+      tx.query<{ res: { reconciled: boolean; already_applied: boolean } }>(
+        `select public.sync_upsert_opening_balance($1,$2,$3,$4,$5,$6,$7,$8) as res`,
+        [obA, -250_000, '2026-11-01T15:30:00+05:30', 'Adjusted deficit', opEdit1, '2026-11-01T10:00:00Z', '2026-11-03T10:00:00Z', 1],
+      ),
+    );
+    expect(editReplay.rows[0].res.reconciled).toBe(true);
+
+    // Replaying superseded opA (v1) after opEdit1 (v2) MUST fail and CANNOT overwrite newer data!
+    await expect(
+      asRole(db, 'authenticated', USER_A, (tx) =>
+        tx.query(
+          `select public.sync_upsert_opening_balance($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [obA, -500_000, '2026-11-01T10:00:00Z', 'Initial deficit', opA, '2026-11-01T10:00:00Z', '2026-11-01T10:00:00Z', null],
+        ),
+      ),
+    ).rejects.toThrow(/superseded/i);
+
+    // Passing opEdit1 to sync_delete_opening_balance MUST fail (cross-RPC operation reuse)
+    await expect(
+      asRole(db, 'authenticated', USER_A, (tx) =>
+        tx.query(`select public.sync_delete_opening_balance($1,$2,$3,$4)`, [
+          obA,
+          opEdit1,
+          '2026-11-04T10:00:00Z',
+          2,
+        ]),
+      ),
+    ).rejects.toThrow(/Idempotency conflict/i);
+
+    // Soft-delete obA using fresh opDel1 -> retry reconciles -> different opDel2 rejected!
+    const opDel1 = 'aaaa0007-0001-4000-8000-000000000102';
+    const opDel2 = 'aaaa0007-0001-4000-8000-000000000103';
+    await asRole(db, 'authenticated', USER_A, (tx) =>
+      tx.query(`select public.sync_delete_opening_balance($1,$2,$3,$4)`, [
+        obA,
+        opDel1,
+        '2026-11-04T10:00:00Z',
+        2,
+      ]),
+    );
+    const delReplay = await asRole(db, 'authenticated', USER_A, (tx) =>
+      tx.query<{ res: { reconciled: boolean; already_deleted: boolean } }>(
+        `select public.sync_delete_opening_balance($1,$2,$3,$4) as res`,
+        [obA, opDel1, '2026-11-04T10:00:00Z', 2],
+      ),
+    );
+    expect(delReplay.rows[0].res.reconciled).toBe(true);
+    expect(delReplay.rows[0].res.already_deleted).toBe(true);
+    await expect(
+      asRole(db, 'authenticated', USER_A, (tx) =>
+        tx.query(`select public.sync_delete_opening_balance($1,$2,$3,$4)`, [
+          obA,
+          opDel2,
+          '2026-11-04T10:00:00Z',
+          2,
+        ]),
+      ),
+    ).rejects.toThrow(/Concurrency conflict/i);
+
+    // Replay of already-deleted creation/edit operations MUST fail
+    await expect(
+      asRole(db, 'authenticated', USER_A, (tx) =>
+        tx.query(
+          `select public.sync_upsert_opening_balance($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [obA, -500_000, '2026-11-01T10:00:00Z', 'Initial deficit', opA, '2026-11-01T10:00:00Z', '2026-11-01T10:00:00Z', null],
+        ),
+      ),
+    ).rejects.toThrow(/already been deleted|cannot be replayed/i);
+
+    // Direct tampering on opening_balance_operations MUST fail
+    await expect(
+      asRole(db, 'authenticated', USER_A, (tx) =>
+        tx.query(`update public.opening_balance_operations set resulting_version = 99 where operation_id = $1`, [opA]),
+      ),
+    ).rejects.toThrow();
+
+    // Offline previously-unsynchronized expense conversion validates full source payload + UTC normalization
+    const expOffline = 'aaaa0007-0001-4000-8000-000000000110';
+    const obOffline = 'aaaa0007-0001-4000-8000-000000000111';
+    const opOffline = 'aaaa0007-0001-4000-8000-000000000112';
+    const opOfflineRev = 'aaaa0007-0001-4000-8000-000000000113';
+    await asRole(db, 'authenticated', USER_A, (tx) =>
+      tx.query(
+        `select public.sync_convert_to_opening_balance($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+        [
+          obOffline,
+          'expense',
+          expOffline,
+          6_000_000,
+          '2026-11-28T10:00:00Z',
+          'Offline converted',
+          opOffline,
+          '2026-11-28T10:00:00Z',
+          '2026-11-28T10:05:00Z',
+          null,
+          'Mislogged prior cash',
+          6_000_000,
+          '2026-11-28T09:00:00Z',
+        ],
+      ),
+    );
+    // Replay with altered p_source_amount_minor or p_source_remark MUST fail!
+    await expect(
+      asRole(db, 'authenticated', USER_A, (tx) =>
+        tx.query(
+          `select public.sync_convert_to_opening_balance($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+          [
+            obOffline,
+            'expense',
+            expOffline,
+            6_000_000,
+            '2026-11-28T10:00:00Z',
+            'Offline converted',
+            opOffline,
+            '2026-11-28T10:00:00Z',
+            '2026-11-28T10:05:00Z',
+            null,
+            'Tampered source remark',
+            7_000_000,
+            '2026-11-28T09:00:00Z',
+          ],
+        ),
+      ),
+    ).rejects.toThrow(/Idempotency conflict/i);
+    // Retry with UTC+05:30 offset equivalent timestamps reconciles cleanly!
+    const convOffsetRetry = await asRole(db, 'authenticated', USER_A, (tx) =>
+      tx.query<{ res: { reconciled: boolean } }>(
+        `select public.sync_convert_to_opening_balance($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) as res`,
+        [
+          obOffline,
+          'expense',
+          expOffline,
+          6_000_000,
+          '2026-11-28T15:30:00+05:30',
+          'Offline converted',
+          opOffline,
+          '2026-11-28T10:00:00Z',
+          '2026-11-28T10:05:00Z',
+          null,
+          'Mislogged prior cash',
+          6_000_000,
+          '2026-11-28T14:30:00+05:30',
+        ],
+      ),
+    );
+    expect(convOffsetRetry.rows[0].res.reconciled).toBe(true);
+    await asRole(db, 'authenticated', USER_A, (tx) =>
+      tx.query(`select public.sync_reverse_opening_balance_conversion($1,$2,$3,$4)`, [
+        obOffline,
+        opOfflineRev,
+        '2026-11-29T10:00:00Z',
+        1,
+      ]),
+    );
+
+    // USER_A creates Other Income Rs. 60,000, then converts it atomically
+    await asRole(db, 'authenticated', USER_A, (tx) =>
+      tx.query(
+        `insert into public.other_incomes (id, user_id, remark, amount_minor, occurred_at, version)
+         values ($1, $2, 'Prev month cash', 6000000, '2026-11-28T10:00:00Z', 1)`,
+        [incA, USER_A],
+      ),
+    );
+    await asRole(db, 'authenticated', USER_A, (tx) =>
+      tx.query(
+        `select public.sync_convert_to_opening_balance($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+        [
+          obConv,
+          'income',
+          incA,
+          6_000_000,
+          '2026-11-28T10:00:00Z',
+          'Carried from Nov',
+          opConv,
+          '2026-12-01T10:00:00Z',
+          '2026-12-01T10:00:00Z',
+          1,
+        ],
+      ),
+    );
+
+    // Stale cached v1.0.4 client attempting to resurrect or update the converted income directly MUST be blocked!
+    await expect(
+      asRole(db, 'authenticated', USER_A, (tx) =>
+        tx.query(
+          `update public.other_incomes set deleted_at = null, version = 3 where id = $1`,
+          [incA],
+        ),
+      ),
+    ).rejects.toThrow(/converted into an opening balance/i);
+
+    // Explicit reversal using distinct opRev restores incA; identical opRev retry reconciles; different opRev2 fails!
+    const opConvRev = 'aaaa0007-0001-4000-8000-000000000120';
+    const opConvRev2 = 'aaaa0007-0001-4000-8000-000000000121';
+    await asRole(db, 'authenticated', USER_A, (tx) =>
+      tx.query(`select public.sync_reverse_opening_balance_conversion($1,$2,$3,$4)`, [
+        obConv,
+        opConvRev,
+        '2026-12-01T11:00:00Z',
+        1,
+      ]),
+    );
+    const revRetry = await asRole(db, 'authenticated', USER_A, (tx) =>
+      tx.query<{ res: { reconciled: boolean; already_reversed: boolean } }>(
+        `select public.sync_reverse_opening_balance_conversion($1,$2,$3,$4) as res`,
+        [obConv, opConvRev, '2026-12-01T11:00:00Z', 1],
+      ),
+    );
+    expect(revRetry.rows[0].res.reconciled).toBe(true);
+    expect(revRetry.rows[0].res.already_reversed).toBe(true);
+    await expect(
+      asRole(db, 'authenticated', USER_A, (tx) =>
+        tx.query(`select public.sync_reverse_opening_balance_conversion($1,$2,$3,$4)`, [
+          obConv,
+          opConvRev2,
+          '2026-12-01T11:00:00Z',
+          1,
+        ]),
+      ),
+    ).rejects.toThrow(/already been reversed/i);
+    const restoredInc = await db.query<{ deleted_at: string | null }>(
+      `select deleted_at from public.other_incomes where id = $1`,
+      [incA],
+    );
+    expect(restoredInc.rows[0].deleted_at).toBeNull();
+
+    // Permanent deletion of a converted opening balance MUST continue blocking stale-client resurrection of source forever
+    const expB = 'aaaa0007-0001-4000-8000-000000000010';
+    const obExpPerm = 'aaaa0007-0001-4000-8000-000000000011';
+    const opExpPerm = 'aaaa0007-0001-4000-8000-000000000012';
+    const opExpPermDel = 'aaaa0007-0001-4000-8000-000000000122';
+    const opExpPermRev = 'aaaa0007-0001-4000-8000-000000000123';
+    await asRole(db, 'authenticated', USER_A, (tx) =>
+      tx.query(
+        `insert into public.expenses (id, user_id, remark, amount_minor, occurred_at, version)
+         values ($1, $2, 'Mislogged 60k expense', 6000000, '2026-11-28T10:00:00Z', 1)`,
+        [expB, USER_A],
+      ),
+    );
+    await asRole(db, 'authenticated', USER_A, (tx) =>
+      tx.query(
+        `select public.sync_convert_to_opening_balance($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+        [
+          obExpPerm,
+          'expense',
+          expB,
+          6_000_000,
+          '2026-11-28T10:00:00Z',
+          'Converted from expense',
+          opExpPerm,
+          '2026-12-01T12:00:00Z',
+          '2026-12-01T12:00:00Z',
+          1,
+        ],
+      ),
+    );
+    await asRole(db, 'authenticated', USER_A, (tx) =>
+      tx.query(`select public.sync_delete_opening_balance($1,$2,$3,$4)`, [
+        obExpPerm,
+        opExpPermDel,
+        '2026-12-01T13:00:00Z',
+        1,
+      ]),
+    );
+    // Even AFTER permanent delete of obExpPerm, stale client cannot resurrect expB and reversing a permanently deleted OB is blocked
+    await expect(
+      asRole(db, 'authenticated', USER_A, (tx) =>
+        tx.query(`update public.expenses set deleted_at = null, version = 3 where id = $1`, [expB]),
+      ),
+    ).rejects.toThrow(/converted into an opening balance/i);
+    await expect(
+      asRole(db, 'authenticated', USER_A, (tx) =>
+        tx.query(`select public.sync_reverse_opening_balance_conversion($1,$2,$3,$4)`, [
+          obExpPerm,
+          opExpPermRev,
+          '2026-12-01T14:00:00Z',
+          2,
+        ]),
+      ),
+    ).rejects.toThrow(/permanently deleted/i);
+
+    // Re-convert incA once more so USER_A active obConv exists for cross-user isolation & cascade verification
+    const obFinalA = 'aaaa0007-0001-4000-8000-000000000020';
+    const opFinalA = 'aaaa0007-0001-4000-8000-000000000021';
+    await asRole(db, 'authenticated', USER_A, (tx) =>
+      tx.query(
+        `select public.sync_convert_to_opening_balance($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+        [
+          obFinalA,
+          'income',
+          incA,
+          6_000_000,
+          '2026-11-28T10:00:00Z',
+          'Final active obA',
+          opFinalA,
+          '2026-12-01T15:00:00Z',
+          '2026-12-01T15:00:00Z',
+          3,
+        ],
+      ),
+    );
+
+    // Cross-user isolation: USER_B cannot view or delete USER_A's opening balance
+    const visibleToB = await asRole(db, 'authenticated', USER_B, (tx) =>
+      tx.query(`select * from public.opening_balances`),
+    );
+    expect(visibleToB.rows).toHaveLength(0);
+    await expect(
+      asRole(db, 'authenticated', USER_B, (tx) =>
+        tx.query(`select public.sync_delete_opening_balance($1,$2,$3,$4)`, [
+          obFinalA,
+          opB,
+          '2026-12-02T10:00:00Z',
+          1,
+        ]),
+      ),
+    ).rejects.toThrow(/Access denied/i);
+
+    // Seed USER_B opening balance, then delete USER_A auth row -> ON DELETE CASCADE cleans USER_A without touching USER_B
+    await asRole(db, 'authenticated', USER_B, (tx) =>
+      tx.query(
+        `select public.sync_upsert_opening_balance($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [obB, 2_000_000, '2026-12-01T10:00:00Z', 'B start', opB, '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z', null],
+      ),
+    );
+
+    await db.query(`delete from auth.users where id = $1`, [USER_A]);
+    const userAObs = await db.query<{ cnt: number }>(
+      `select count(*)::int as cnt from public.opening_balances where user_id = $1`,
+      [USER_A],
+    );
+    expect(userAObs.rows[0].cnt).toBe(0);
+    const userBObs = await db.query<{ id: string }>(
+      `select id from public.opening_balances where user_id = $1`,
+      [USER_B],
+    );
+    expect(userBObs.rows.map((r) => r.id)).toEqual([obB]);
+
+    await db.close();
   });
 });

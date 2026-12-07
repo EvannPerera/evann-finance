@@ -14,6 +14,7 @@ export type EntityType =
   | 'account'
   | 'expense'
   | 'income'
+  | 'opening_balance'
   | 'loan'
   | 'loan_repayment'
   | 'account_funding_allocation'
@@ -58,6 +59,16 @@ export interface OtherIncome extends BaseRecord {
   remark: string;
   amountMinor: number;
   occurredAt: string;
+}
+
+export interface OpeningBalance extends BaseRecord {
+  amountMinor: number; // Integer minor units; supports positive, zero, or negative
+  effectiveAt: string;
+  remark: string;
+  operationId: string;
+  convertedFromType: 'income' | 'expense' | null;
+  convertedFromId: string | null;
+  conversionReversedAt?: string | null;
 }
 
 export interface Loan extends BaseRecord {
@@ -107,6 +118,7 @@ export type SyncEntityRecord =
   | CodmAccount
   | Expense
   | OtherIncome
+  | OpeningBalance
   | Loan
   | LoanRepayment
   | AccountFundingAllocation
@@ -120,6 +132,9 @@ export interface SyncConflict {
   remoteRecord: SyncEntityRecord;
   localAllocations?: AccountFundingAllocation[];
   remoteAllocations?: AccountFundingAllocation[];
+  remoteSourceRecord?: OtherIncome | Expense | null;
+  remoteSourceVersion?: number | null;
+  remoteSourceDeleted?: boolean;
   detectedAt: string;
   reason: string;
 }
@@ -168,10 +183,28 @@ export interface PeriodSummary {
   outstandingLoansCountAsOfPeriodEnd: number;
   netEarningsMinor: number;
   cashFlowMinor: number;
+  priorCarryForwardMinor: number;
+  openingBalanceEntryInPeriodMinor: number;
+  openingCashBalanceMinor: number;
+  totalCashReceivedMinor: number;
+  totalCashSpentMinor: number;
+  closingCashBalanceMinor: number;
   unsoldPersonalCapitalMinor: number;
   unsoldBorrowedCapitalMinor: number;
   unsoldInventoryValueMinor: number;
   unsoldInventoryCount: number;
+}
+
+export interface CashBalancePosition {
+  availableCashMinor: number;
+  unsoldInventoryValueMinor: number;
+  unsoldInventoryCount: number;
+  outstandingLoanDebtMinor: number;
+  outstandingLoansCount: number;
+  netFinancialPositionMinor: number;
+  activeOpeningBalance: OpeningBalance | null;
+  futureScheduledCount: number;
+  futureScheduledNetMinor: number;
 }
 
 export interface MetricDelta {
@@ -185,6 +218,7 @@ export interface MonthlyComparison {
   codmProfit: MetricDelta;
   netEarnings: MetricDelta;
   cashFlow: MetricDelta;
+  closingCashBalance: MetricDelta;
   expenses: MetricDelta;
   otherIncome: MetricDelta;
   accountInvestment: MetricDelta;
@@ -192,6 +226,7 @@ export interface MonthlyComparison {
 }
 
 export type UnifiedTransactionKind =
+  | 'opening_balance'
   | 'account_purchase'
   | 'account_sale'
   | 'account_resale'
@@ -217,6 +252,7 @@ export interface UnifiedTransaction {
   tradeChainId?: string;
   unusedBorrowedRepaidMinor?: number;
   otherFundsRepaidMinor?: number;
+  convertedFromType?: 'income' | 'expense' | null;
   signedCashFlowMinor: number;
   profitMinor?: number;
   occurredAt: string;
@@ -239,12 +275,13 @@ export interface LoanSummary {
 
 export interface BackupPayload {
   app: 'EvannFinance';
-  schemaVersion: 1 | 2 | 3 | 4;
+  schemaVersion: 1 | 2 | 3 | 4 | 5;
   exportedAt: string;
   currency: 'LKR';
   accounts: CodmAccount[];
   expenses: Expense[];
   otherIncomes: OtherIncome[];
+  openingBalances?: OpeningBalance[];
   loans?: Loan[];
   loanRepayments?: LoanRepayment[];
   accountFundingAllocations?: AccountFundingAllocation[];

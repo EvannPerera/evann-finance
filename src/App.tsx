@@ -1,6 +1,7 @@
 import { BottomNav } from './components/BottomNav';
 import { Header } from './components/Header';
 import { PwaUpdateBanner } from './components/PwaUpdateBanner';
+import { OpeningBalanceModal } from './components/modals/OpeningBalanceModal';
 import { QuickForms } from './components/modals/QuickForms';
 import { SettingsModal } from './components/modals/SettingsModal';
 import { TradeAccountModal } from './components/modals/TradeAccountModal';
@@ -26,6 +27,7 @@ function AppShell() {
         {activeTab === 'reports' && <ReportsView />}
       </main>
       <BottomNav />
+      <OpeningBalanceModal />
       <QuickForms />
       <TradeAccountModal />
       <TradeHistoryModal />

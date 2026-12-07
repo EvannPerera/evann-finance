@@ -10,6 +10,7 @@ import {
   Repeat,
   Search,
   Trash2,
+  Wallet,
   X,
 } from 'lucide-react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
@@ -19,6 +20,7 @@ import {
   deleteExpense,
   deleteLoan,
   deleteLoanRepayment,
+  deleteOpeningBalance,
   deleteOtherIncome,
 } from '../db/database';
 import { buildUnifiedTransactions } from '../lib/calculations';
@@ -34,6 +36,7 @@ export function TransactionsView() {
     accountTrades,
     expenses,
     otherIncomes,
+    openingBalances,
     loans,
     loanRepayments,
     accountFundingAllocations,
@@ -55,11 +58,13 @@ export function TransactionsView() {
         repayments: loanRepayments,
         allocations: accountFundingAllocations,
         trades: accountTrades,
+        openingBalances,
       }),
     [
       accounts,
       expenses,
       otherIncomes,
+      openingBalances,
       loans,
       loanRepayments,
       accountFundingAllocations,
@@ -115,7 +120,9 @@ export function TransactionsView() {
 
   const handleEdit = (tx: UnifiedTransaction) => {
     setActionError(null);
-    if (tx.kind === 'account_trade') {
+    if (tx.kind === 'opening_balance') {
+      setModal({ type: 'opening_balance' });
+    } else if (tx.kind === 'account_trade') {
       const trade = tradeById.get(tx.sourceId);
       if (trade) {
         setModal({ type: 'trade_history', chainId: trade.chainId });
@@ -142,7 +149,9 @@ export function TransactionsView() {
     if (!pendingDelete) return;
     setActionError(null);
     try {
-      if (pendingDelete.kind === 'expense') {
+      if (pendingDelete.kind === 'opening_balance') {
+        await deleteOpeningBalance(pendingDelete.sourceId);
+      } else if (pendingDelete.kind === 'expense') {
         await deleteExpense(pendingDelete.sourceId);
       } else if (pendingDelete.kind === 'income') {
         await deleteOtherIncome(pendingDelete.sourceId);
@@ -271,8 +280,12 @@ export function TransactionsView() {
           {filtered.map((tx) => {
             const isInflow = tx.signedCashFlowMinor >= 0;
             const kindLabel =
-              tx.kind === 'expense'
-                ? 'Expense'
+              tx.kind === 'opening_balance'
+                ? tx.convertedFromType
+                  ? `Opening Balance (Converted from ${tx.convertedFromType === 'income' ? 'Income' : 'Expense'})`
+                  : 'Opening Balance'
+                : tx.kind === 'expense'
+                  ? 'Expense'
                 : tx.kind === 'income'
                   ? 'Other Income'
                   : tx.kind === 'account_purchase'
@@ -295,20 +308,24 @@ export function TransactionsView() {
                 <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3">
                   <div
                     className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
-                      tx.kind === 'account_resale'
-                        ? 'bg-indigo-500/15 text-indigo-500'
-                        : tx.kind === 'account_trade'
-                          ? 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-400'
-                          : tx.kind === 'loan_received'
-                            ? 'bg-sky-500/15 text-sky-500'
-                            : tx.kind === 'loan_repayment'
-                              ? 'bg-amber-500/15 text-amber-500'
-                              : isInflow
-                                ? 'bg-emerald-500/15 text-emerald-500'
-                                : 'bg-rose-500/15 text-rose-500'
+                      tx.kind === 'opening_balance'
+                        ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                        : tx.kind === 'account_resale'
+                          ? 'bg-indigo-500/15 text-indigo-500'
+                          : tx.kind === 'account_trade'
+                            ? 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-400'
+                            : tx.kind === 'loan_received'
+                              ? 'bg-sky-500/15 text-sky-500'
+                              : tx.kind === 'loan_repayment'
+                                ? 'bg-amber-500/15 text-amber-500'
+                                : isInflow
+                                  ? 'bg-emerald-500/15 text-emerald-500'
+                                  : 'bg-rose-500/15 text-rose-500'
                     }`}
                   >
-                    {tx.kind === 'account_resale' ? (
+                    {tx.kind === 'opening_balance' ? (
+                      <Wallet className="h-4 w-4" />
+                    ) : tx.kind === 'account_resale' ? (
                       <Repeat className="h-4 w-4" />
                     ) : tx.kind === 'account_trade' ? (
                       <ArrowRightLeft className="h-4 w-4" />
@@ -387,7 +404,13 @@ export function TransactionsView() {
                     <button
                       type="button"
                       aria-label={`Delete ${tx.remark}`}
-                      onClick={() => setPendingDelete(tx)}
+                      onClick={() => {
+                        if (tx.kind === 'opening_balance' && tx.convertedFromType) {
+                          setModal({ type: 'opening_balance', openRemovalChoice: true });
+                        } else {
+                          setPendingDelete(tx);
+                        }
+                      }}
                       className="flex h-9 w-9 items-center justify-center rounded-xl text-rose-500 transition hover:bg-rose-500/10"
                     >
                       <Trash2 className="h-4 w-4" />

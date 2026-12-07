@@ -16,6 +16,7 @@ export function ReportsView() {
     accountTrades,
     expenses,
     otherIncomes,
+    openingBalances,
     loans,
     loanRepayments,
     accountFundingAllocations,
@@ -32,8 +33,9 @@ export function ReportsView() {
       repayments: loanRepayments,
       allocations: accountFundingAllocations,
       trades: accountTrades,
+      openingBalances,
     }),
-    [loans, loanRepayments, accountFundingAllocations, accountTrades],
+    [loans, loanRepayments, accountFundingAllocations, accountTrades, openingBalances],
   );
 
   const summary = useMemo(
@@ -85,6 +87,7 @@ export function ReportsView() {
   const prevMonth = getPreviousMonth(selectedYear, selectedMonth);
 
   const comparisonRows = [
+    { label: 'Closing Cash Balance', delta: comparison.closingCashBalance, invertColor: false },
     { label: 'Net Earnings', delta: comparison.netEarnings, invertColor: false },
     { label: 'Realized CODM Profit', delta: comparison.codmProfit, invertColor: false },
     { label: 'Cash Flow', delta: comparison.cashFlow, invertColor: false },
@@ -140,6 +143,62 @@ export function ReportsView() {
         </h3>
 
         <dl className="mt-4 space-y-3 text-sm">
+          <div className="space-y-2 rounded-2xl bg-slate-50 p-3.5 text-xs dark:bg-slate-900/60">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              Cash Balances & Movement
+            </p>
+            <div className="flex items-center justify-between gap-3">
+              <dt className="text-slate-600 dark:text-slate-300">Opening Cash Balance</dt>
+              <dd
+                className={`tabular-nums font-semibold ${
+                  summary.openingCashBalanceMinor >= 0
+                    ? 'text-slate-900 dark:text-slate-100'
+                    : 'text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                {formatCurrency(summary.openingCashBalanceMinor)}
+              </dd>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <dt className="text-slate-600 dark:text-slate-300">Total Cash Received</dt>
+              <dd className="tabular-nums font-semibold text-emerald-600 dark:text-emerald-400">
+                +{formatCurrency(summary.totalCashReceivedMinor)}
+              </dd>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <dt className="text-slate-600 dark:text-slate-300">Total Cash Spent</dt>
+              <dd className="tabular-nums font-semibold text-rose-600 dark:text-rose-400">
+                -{formatCurrency(summary.totalCashSpentMinor)}
+              </dd>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <dt className="text-slate-600 dark:text-slate-300">Net Cash Movement</dt>
+              <dd
+                className={`tabular-nums font-semibold ${
+                  summary.cashFlowMinor >= 0
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                {formatCurrency(summary.cashFlowMinor, { showSign: true })}
+              </dd>
+            </div>
+            <div className="flex items-center justify-between gap-3 border-t border-slate-200/80 pt-2 dark:border-slate-800">
+              <dt className="font-semibold text-slate-900 dark:text-slate-100">
+                Closing Cash Balance
+              </dt>
+              <dd
+                className={`tabular-nums text-sm font-bold ${
+                  summary.closingCashBalanceMinor >= 0
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                {formatCurrency(summary.closingCashBalanceMinor)}
+              </dd>
+            </div>
+          </div>
+
           <div className="flex items-center justify-between gap-3">
             <dt className="min-w-0 text-slate-600 dark:text-slate-300">
               CODM Purchases (Personal Funds)
@@ -335,6 +394,27 @@ export function ReportsView() {
               <dd className="tabular-nums shrink-0 text-right font-bold text-amber-600 dark:text-amber-400">
                 {formatCurrency(summary.outstandingDebtAsOfPeriodEndMinor)} (
                 {summary.outstandingLoansCountAsOfPeriodEnd})
+              </dd>
+            </div>
+            <div className="mt-2 flex items-center justify-between gap-3 border-t border-slate-100 pt-2 dark:border-slate-800">
+              <dt className="min-w-0 font-semibold text-slate-900 dark:text-slate-100">
+                Net Position (Period End)
+              </dt>
+              <dd
+                className={`tabular-nums shrink-0 text-right font-bold ${
+                  summary.closingCashBalanceMinor +
+                    summary.unsoldInventoryValueMinor -
+                    summary.outstandingDebtAsOfPeriodEndMinor >=
+                  0
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                {formatCurrency(
+                  summary.closingCashBalanceMinor +
+                    summary.unsoldInventoryValueMinor -
+                    summary.outstandingDebtAsOfPeriodEndMinor,
+                )}
               </dd>
             </div>
           </div>

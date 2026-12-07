@@ -30,6 +30,9 @@ export function HomeView() {
     accountTrades,
     expenses,
     otherIncomes,
+    openingBalances,
+    activeOpeningBalance,
+    cashPosition,
     loans,
     loanRepayments,
     accountFundingAllocations,
@@ -48,8 +51,9 @@ export function HomeView() {
       repayments: loanRepayments,
       allocations: accountFundingAllocations,
       trades: accountTrades,
+      openingBalances,
     }),
-    [loans, loanRepayments, accountFundingAllocations, accountTrades],
+    [loans, loanRepayments, accountFundingAllocations, accountTrades, openingBalances],
   );
 
   const summary = useMemo(
@@ -111,6 +115,10 @@ export function HomeView() {
   );
 
   const handleOpenTransaction = (kind: string, sourceId: string) => {
+    if (kind === 'opening_balance') {
+      setModal({ type: 'opening_balance' });
+      return;
+    }
     if (kind === 'account_trade') {
       const trade = tradeById.get(sourceId);
       if (trade) {
@@ -140,6 +148,8 @@ export function HomeView() {
     }
   };
 
+  const cashPositive = cashPosition.availableCashMinor >= 0;
+  const closingPositive = summary.closingCashBalanceMinor >= 0;
   const earningsPositive = summary.netEarningsMinor >= 0;
   const earningsDiff = comparison.netEarnings.diffMinor;
 
@@ -147,66 +157,130 @@ export function HomeView() {
     <div className="animate-fade-in space-y-5">
       <MonthYearSwitcher mode="month" />
 
-      {/* Hero Summary Card */}
-      <section className="rounded-3xl border border-slate-200 bg-white p-4 shadow-xs sm:p-5 dark:border-slate-800 dark:bg-gradient-to-br dark:from-[#111827] dark:to-[#0f172a]">
+      {/* Primary Hero Card: Current Available Cash & Selected Month Summary */}
+      <section
+        aria-label="Available cash balance"
+        className="rounded-3xl border border-slate-200 bg-white p-4 shadow-xs sm:p-5 dark:border-slate-800 dark:bg-gradient-to-br dark:from-[#111827] dark:to-[#0f172a]"
+      >
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
-            <p className="text-xs font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Net Monthly Earnings · {formatMonthYear(selectedYear, selectedMonth)}
-            </p>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <p className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Available Cash Balance
+              </p>
+              <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                All-Time Right Now
+              </span>
+            </div>
             <p
+              data-testid="available-cash-value"
               className={`tabular-nums mt-1.5 break-words text-2xl font-bold tracking-tight sm:text-3xl ${
-                earningsPositive
+                cashPositive
                   ? 'text-emerald-600 dark:text-emerald-400'
                   : 'text-rose-600 dark:text-rose-400'
               }`}
             >
-              {formatCurrency(summary.netEarningsMinor, { showSign: true })}
+              {formatCurrency(cashPosition.availableCashMinor)}
             </p>
           </div>
-          <div
-            className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl ${
-              earningsPositive
-                ? 'bg-emerald-500/15 text-emerald-500'
-                : 'bg-rose-500/15 text-rose-500'
-            }`}
-          >
-            {earningsPositive ? (
-              <TrendingUp className="h-5 w-5" />
-            ) : (
-              <TrendingDown className="h-5 w-5" />
-            )}
+          <div className="flex flex-col items-end gap-2">
+            <div
+              className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl ${
+                cashPositive
+                  ? 'bg-emerald-500/15 text-emerald-500'
+                  : 'bg-rose-500/15 text-rose-500'
+              }`}
+            >
+              <Wallet className="h-5 w-5" />
+            </div>
           </div>
         </div>
 
-        <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
-          <span
-            className={`tabular-nums inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-medium ${
-              earningsDiff >= 0
-                ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                : 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
-            }`}
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="min-w-0 space-y-0.5">
+            <span className="tabular-nums block text-slate-500 dark:text-slate-400">
+              Closing Balance ({formatMonthYear(selectedYear, selectedMonth)}):{' '}
+              <strong
+                data-testid="month-closing-balance"
+                className={
+                  closingPositive
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-rose-600 dark:text-rose-400'
+                }
+              >
+                {formatCurrency(summary.closingCashBalanceMinor)}
+              </strong>
+            </span>
+            {cashPosition.futureScheduledCount > 0 && (
+              <span className="tabular-nums block text-[11px] text-slate-500 dark:text-slate-400">
+                Excludes {cashPosition.futureScheduledCount} future-dated entry (
+                {formatCurrency(cashPosition.futureScheduledNetMinor, { showSign: true })})
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setModal({ type: 'opening_balance' })}
+            className="inline-flex min-h-[34px] items-center gap-1 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-2.5 text-[11px] font-semibold text-emerald-700 transition hover:bg-emerald-500/20 dark:text-emerald-300"
           >
-            {formatCurrency(earningsDiff, { showSign: true })} vs prev month
-          </span>
-          <span className="tabular-nums text-slate-500 dark:text-slate-400">
-            Cash Flow:{' '}
-            <strong
-              className={
+            {activeOpeningBalance
+              ? `Edit Opening (${formatCurrency(activeOpeningBalance.amountMinor, { compact: true })})`
+              : 'Set Opening Balance'}
+          </button>
+        </div>
+
+        {/* Selected Month Cash Flow Overview */}
+        <div className="mt-3.5 grid grid-cols-2 gap-2 border-t border-slate-100 pt-3 text-xs sm:grid-cols-4 dark:border-slate-800/80">
+          <div className="min-w-0 rounded-2xl bg-slate-50 p-2.5 dark:bg-slate-900/60">
+            <span className="block truncate text-[11px] text-slate-500 dark:text-slate-400">
+              Opening Balance
+            </span>
+            <span
+              className={`tabular-nums mt-0.5 block break-words font-semibold ${
+                summary.openingCashBalanceMinor >= 0
+                  ? 'text-slate-900 dark:text-slate-100'
+                  : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {formatCurrency(summary.openingCashBalanceMinor)}
+            </span>
+          </div>
+          <div className="min-w-0 rounded-2xl bg-slate-50 p-2.5 dark:bg-slate-900/60">
+            <span className="block truncate text-[11px] text-slate-500 dark:text-slate-400">
+              Cash Received
+            </span>
+            <span className="tabular-nums mt-0.5 block break-words font-semibold text-emerald-600 dark:text-emerald-400">
+              +{formatCurrency(summary.totalCashReceivedMinor)}
+            </span>
+          </div>
+          <div className="min-w-0 rounded-2xl bg-slate-50 p-2.5 dark:bg-slate-900/60">
+            <span className="block truncate text-[11px] text-slate-500 dark:text-slate-400">
+              Cash Spent
+            </span>
+            <span className="tabular-nums mt-0.5 block break-words font-semibold text-rose-600 dark:text-rose-400">
+              -{formatCurrency(summary.totalCashSpentMinor)}
+            </span>
+          </div>
+          <div className="min-w-0 rounded-2xl bg-slate-50 p-2.5 dark:bg-slate-900/60">
+            <span className="block truncate text-[11px] text-slate-500 dark:text-slate-400">
+              Net Cash Flow
+            </span>
+            <span
+              className={`tabular-nums mt-0.5 block break-words font-bold ${
                 summary.cashFlowMinor >= 0
                   ? 'text-emerald-600 dark:text-emerald-400'
                   : 'text-rose-600 dark:text-rose-400'
-              }
+              }`}
             >
               {formatCurrency(summary.cashFlowMinor, { showSign: true })}
-            </strong>
-          </span>
+            </span>
+          </div>
         </div>
       </section>
 
       {/* Quick Actions */}
       <section aria-label="Quick actions" className="space-y-2.5">
-        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
           <button
             type="button"
             onClick={() => setModal({ type: 'buy_account' })}
@@ -304,6 +378,19 @@ export function HomeView() {
               Add Income
             </span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => setModal({ type: 'opening_balance' })}
+            className="flex min-h-[68px] flex-col items-start justify-between rounded-2xl border border-slate-200 bg-white p-3.5 text-left shadow-xs transition hover:border-emerald-500/40 active:scale-[0.98] dark:border-slate-800 dark:bg-[#111827]"
+          >
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-500">
+              <Wallet className="h-4 w-4" />
+            </div>
+            <span className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+              Opening Balance
+            </span>
+          </button>
         </div>
 
         <div className="grid grid-cols-2 gap-2.5">
@@ -348,6 +435,29 @@ export function HomeView() {
       {/* Monthly Financial Metrics Grid */}
       <section aria-label="Monthly breakdown" className="grid grid-cols-2 gap-2.5">
         <div className="min-w-0 rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4 dark:border-slate-800 dark:bg-[#111827]">
+          <div className="flex items-center justify-between gap-1">
+            <p className="truncate text-xs text-slate-500 dark:text-slate-400">Net Earnings</p>
+            {earningsPositive ? (
+              <TrendingUp className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+            ) : (
+              <TrendingDown className="h-3.5 w-3.5 shrink-0 text-rose-500" />
+            )}
+          </div>
+          <p
+            className={`tabular-nums mt-1 break-words text-sm font-bold sm:text-base ${
+              earningsPositive
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : 'text-rose-600 dark:text-rose-400'
+            }`}
+          >
+            {formatCurrency(summary.netEarningsMinor, { showSign: true })}
+          </p>
+          <p className="tabular-nums mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+            {formatCurrency(earningsDiff, { showSign: true })} vs prev month
+          </p>
+        </div>
+
+        <div className="min-w-0 rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4 dark:border-slate-800 dark:bg-[#111827]">
           <p className="truncate text-xs text-slate-500 dark:text-slate-400">CODM Purchases</p>
           <p className="tabular-nums mt-1 break-words text-sm font-bold text-slate-900 sm:text-base dark:text-slate-100">
             {formatCurrency(summary.accountInvestmentMinor)}
@@ -386,22 +496,12 @@ export function HomeView() {
         </div>
 
         <div className="min-w-0 rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4 dark:border-slate-800 dark:bg-[#111827]">
-          <p className="truncate text-xs text-slate-500 dark:text-slate-400">Other Income</p>
-          <p className="tabular-nums mt-1 break-words text-sm font-bold text-emerald-600 sm:text-base dark:text-emerald-400">
-            {formatCurrency(summary.otherIncomeMinor)}
-          </p>
-          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-            {summary.otherIncomeCount} entries
-          </p>
-        </div>
-
-        <div className="min-w-0 rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4 dark:border-slate-800 dark:bg-[#111827]">
           <p className="truncate text-xs text-slate-500 dark:text-slate-400">Personal Expenses</p>
           <p className="tabular-nums mt-1 break-words text-sm font-bold text-rose-600 sm:text-base dark:text-rose-400">
             {formatCurrency(summary.expensesMinor)}
           </p>
           <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-            {summary.expensesCount} entries
+            {summary.expensesCount} entries · Other Inc {formatCurrency(summary.otherIncomeMinor, { compact: true })}
           </p>
         </div>
 
@@ -415,6 +515,109 @@ export function HomeView() {
               ? `Personal ${formatCurrency(summary.unsoldPersonalCapitalMinor, { compact: true })} · Borrowed ${formatCurrency(summary.unsoldBorrowedCapitalMinor, { compact: true })}`
               : `${summary.unsoldInventoryCount} unsold at period end`}
           </p>
+        </div>
+      </section>
+
+      {/* Cash Spending Breakdown */}
+      <section
+        aria-label="Cash spending summary"
+        className="rounded-3xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]"
+      >
+        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            Cash Spending · {formatMonthYear(selectedYear, selectedMonth)}
+          </h2>
+          <span className="tabular-nums text-xs font-bold text-rose-600 dark:text-rose-400">
+            Total -{formatCurrency(summary.totalCashSpentMinor)}
+          </span>
+        </div>
+        <div className="space-y-1.5 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-slate-600 dark:text-slate-300">CODM Account Purchases</span>
+            <span className="tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+              {formatCurrency(summary.accountInvestmentMinor)}
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-slate-600 dark:text-slate-300">Personal Expenses</span>
+            <span className="tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+              {formatCurrency(summary.expensesMinor)}
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-slate-600 dark:text-slate-300">Supplier Resale Payments</span>
+            <span className="tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+              {formatCurrency(summary.resoldSupplierCostMinor)}
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-slate-600 dark:text-slate-300">Trade-In Extra Cash Paid</span>
+            <span className="tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+              {formatCurrency(summary.tradeCashPaidMinor)}
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-slate-600 dark:text-slate-300">Loan Repayments</span>
+            <span className="tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+              {formatCurrency(summary.loanRepaymentsMinor)}
+            </span>
+          </div>
+        </div>
+        <p className="mt-2.5 text-[11px] text-slate-500 dark:text-slate-400">
+          Purchases and expenses reduce available cash immediately without counting unsold inventory as trading losses.
+        </p>
+      </section>
+
+      {/* Secondary Financial Position */}
+      <section
+        aria-label="Financial position"
+        className="rounded-3xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]"
+      >
+        <div className="mb-2.5 flex items-center justify-between gap-2">
+          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            Financial Position (Current)
+          </h2>
+          <span
+            className={`tabular-nums text-xs font-bold ${
+              cashPosition.netFinancialPositionMinor >= 0
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : 'text-rose-600 dark:text-rose-400'
+            }`}
+          >
+            Net {formatCurrency(cashPosition.netFinancialPositionMinor)}
+          </span>
+        </div>
+        <div className="grid grid-cols-3 gap-2 text-xs">
+          <div className="min-w-0 rounded-2xl bg-slate-50 p-2.5 dark:bg-slate-900/60">
+            <span className="block truncate text-[11px] text-slate-500 dark:text-slate-400">
+              Available Cash
+            </span>
+            <span
+              className={`tabular-nums mt-0.5 block break-words font-semibold ${
+                cashPosition.availableCashMinor >= 0
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {formatCurrency(cashPosition.availableCashMinor, { compact: true })}
+            </span>
+          </div>
+          <div className="min-w-0 rounded-2xl bg-slate-50 p-2.5 dark:bg-slate-900/60">
+            <span className="block truncate text-[11px] text-slate-500 dark:text-slate-400">
+              Inventory Value
+            </span>
+            <span className="tabular-nums mt-0.5 block break-words font-semibold text-amber-600 dark:text-amber-400">
+              {formatCurrency(cashPosition.unsoldInventoryValueMinor, { compact: true })}
+            </span>
+          </div>
+          <div className="min-w-0 rounded-2xl bg-slate-50 p-2.5 dark:bg-slate-900/60">
+            <span className="block truncate text-[11px] text-slate-500 dark:text-slate-400">
+              Loan Debt
+            </span>
+            <span className="tabular-nums mt-0.5 block break-words font-semibold text-rose-600 dark:text-rose-400">
+              -{formatCurrency(cashPosition.outstandingLoanDebtMinor, { compact: true })}
+            </span>
+          </div>
         </div>
       </section>
 
@@ -565,21 +768,23 @@ export function HomeView() {
             {recentTransactions.map((tx) => {
               const isInflow = tx.signedCashFlowMinor >= 0;
               const kindLabel =
-                tx.kind === 'account_purchase'
-                  ? 'Account Purchase'
-                  : tx.kind === 'account_sale'
-                    ? 'Account Sale'
-                    : tx.kind === 'account_resale'
-                      ? 'Resold Account'
-                      : tx.kind === 'account_trade'
-                        ? 'Account Trade'
-                        : tx.kind === 'loan_received'
-                          ? 'Loan Received'
-                          : tx.kind === 'loan_repayment'
-                            ? 'Loan Repayment'
-                            : tx.kind === 'expense'
-                              ? 'Expense'
-                              : 'Other Income';
+                tx.kind === 'opening_balance'
+                  ? 'Opening Balance'
+                  : tx.kind === 'account_purchase'
+                    ? 'Account Purchase'
+                    : tx.kind === 'account_sale'
+                      ? 'Account Sale'
+                      : tx.kind === 'account_resale'
+                        ? 'Resold Account'
+                        : tx.kind === 'account_trade'
+                          ? 'Account Trade'
+                          : tx.kind === 'loan_received'
+                            ? 'Loan Received'
+                            : tx.kind === 'loan_repayment'
+                              ? 'Loan Repayment'
+                              : tx.kind === 'expense'
+                                ? 'Expense'
+                                : 'Other Income';
 
               return (
                 <button

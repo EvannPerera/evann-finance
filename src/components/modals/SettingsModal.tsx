@@ -1,4 +1,5 @@
 import React, { useRef, useState } from 'react';
+import { useLiveQuery } from 'dexie-react-hooks';
 import {
   AlertTriangle,
   Cloud,
@@ -18,9 +19,13 @@ import {
   importBackupPayload,
   validateBackupPayload,
 } from '../../db/backup';
+import { calculateCashBalancePosition } from '../../lib/calculations';
 import { formatCurrency } from '../../lib/currency';
 import { formatLocalDateFull } from '../../lib/dates';
-import { resolveSyncConflict } from '../../lib/sync';
+import {
+  getOpeningBalanceConflictMeta,
+  resolveSyncConflict,
+} from '../../lib/sync';
 import type {
   AccountFundingAllocation,
   AccountTrade,
@@ -29,6 +34,7 @@ import type {
   Expense,
   Loan,
   LoanRepayment,
+  OpeningBalance,
   OtherIncome,
   SyncConflict,
 } from '../../types/finance';
@@ -50,6 +56,15 @@ export function SettingsModal() {
     syncError,
     pendingSyncCount,
     syncConflicts,
+    cashPosition,
+    accounts,
+    accountTrades,
+    loans,
+    loanRepayments,
+    accountFundingAllocations,
+    openingBalances,
+    otherIncomes,
+    expenses,
     syncNow,
     signIn,
     signOut,
@@ -64,9 +79,39 @@ export function SettingsModal() {
   const [backupMessage, setBackupMessage] = useState<string | null>(null);
   const [backupError, setBackupError] = useState<string | null>(null);
   const [conflictError, setConflictError] = useState<string | null>(null);
+  const [pendingObResolution, setPendingObResolution] = useState<{
+    conflictId: string;
+    resolution: 'keep_local' | 'keep_remote';
+    competingRemoteSourceAction: 'restore_source' | 'keep_retired';
+  } | null>(null);
   const [pendingImport, setPendingImport] = useState<BackupPayload | null>(null);
   const [confirmSignOutOpen, setConfirmSignOutOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const conflictSourceRecords = useLiveQuery(async () => {
+    const incMap = new Map<string, OtherIncome>();
+    const expMap = new Map<string, Expense>();
+    for (const c of syncConflicts) {
+      if (c.entityType !== 'opening_balance') continue;
+      for (const ob of [
+        c.localRecord as OpeningBalance,
+        c.remoteRecord as OpeningBalance,
+      ]) {
+        if (!ob.convertedFromId || !ob.convertedFromType) continue;
+        if (ob.convertedFromType === 'income' && !incMap.has(ob.convertedFromId)) {
+          const rec = await activeDb.otherIncomes.get(ob.convertedFromId);
+          if (rec) incMap.set(ob.convertedFromId, rec);
+        } else if (
+          ob.convertedFromType === 'expense' &&
+          !expMap.has(ob.convertedFromId)
+        ) {
+          const rec = await activeDb.expenses.get(ob.convertedFromId);
+          if (rec) expMap.set(ob.convertedFromId, rec);
+        }
+      }
+    }
+    return { incMap, expMap };
+  }, [activeDb, syncConflicts]);
 
   if (!modal || modal.type !== 'settings') {
     return null;
@@ -108,7 +153,7 @@ export function SettingsModal() {
       a.remove();
       URL.revokeObjectURL(url);
       setBackupMessage(
-        `Exported ${payload.accounts.length} accounts, ${payload.accountTrades?.length ?? 0} trades, ${payload.loans?.length ?? 0} loans, ${payload.loanRepayments?.length ?? 0} repayments, ${payload.expenses.length} expenses, ${payload.otherIncomes.length} incomes.`,
+        `Exported ${payload.accounts.length} accounts, ${payload.accountTrades?.length ?? 0} trades, ${payload.loans?.length ?? 0} loans, ${payload.loanRepayments?.length ?? 0} repayments, ${payload.expenses.length} expenses, ${payload.otherIncomes.length} incomes${payload.openingBalances?.length ? `, ${payload.openingBalances.length} opening balance` : ''}.`,
       );
     } catch (err) {
       setBackupError(err instanceof Error ? err.message : 'Export failed.');
@@ -140,7 +185,7 @@ export function SettingsModal() {
       const summary = await importBackupPayload(pendingImport, activeDb);
       setPendingImport(null);
       setBackupMessage(
-        `Restored ${summary.accounts} accounts, ${summary.accountTrades} trades, ${summary.loans} loans, ${summary.loanRepayments} repayments, ${summary.expenses} expenses, and ${summary.otherIncomes} incomes.`,
+        `Restored ${summary.accounts} accounts, ${summary.accountTrades} trades, ${summary.loans} loans, ${summary.loanRepayments} repayments, ${summary.expenses} expenses, ${summary.otherIncomes} incomes${summary.openingBalances ? `, and ${summary.openingBalances} opening balance` : ''}.`,
       );
     } catch (err) {
       setPendingImport(null);
@@ -365,11 +410,17 @@ export function SettingsModal() {
                     ) {
                       return (rec as LoanRepayment | AccountFundingAllocation).amountMinor;
                     }
+                    if (c.entityType === 'opening_balance') {
+                      return (rec as OpeningBalance).amountMinor;
+                    }
                     return (rec as Expense | OtherIncome).amountMinor;
                   };
                   const getConflictLabel = (
                     rec: SyncConflict['localRecord'],
                   ): string => {
+                    if (c.entityType === 'opening_balance') {
+                      return (rec as OpeningBalance).remark || 'Opening Balance';
+                    }
                     if (c.entityType === 'account_trade') {
                       return (rec as AccountTrade).notes || 'Account trade-in';
                     }
@@ -388,6 +439,131 @@ export function SettingsModal() {
                   const localAmount = getConflictAmount(c.localRecord);
                   const remoteAmount = getConflictAmount(c.remoteRecord);
 
+                  const isObConflict = c.entityType === 'opening_balance';
+                  const localOb = isObConflict ? (c.localRecord as OpeningBalance) : null;
+                  const remoteOb = isObConflict ? (c.remoteRecord as OpeningBalance) : null;
+                  const localObSrc =
+                    localOb?.convertedFromId && localOb.convertedFromType
+                      ? localOb.convertedFromType === 'income'
+                        ? conflictSourceRecords?.incMap.get(localOb.convertedFromId)
+                        : conflictSourceRecords?.expMap.get(localOb.convertedFromId)
+                      : undefined;
+                  const obMeta = isObConflict
+                    ? getOpeningBalanceConflictMeta(c, localObSrc?.amountMinor ?? null)
+                    : null;
+
+                  const activePendingConfirm =
+                    pendingObResolution?.conflictId === c.id ? pendingObResolution : null;
+
+                  const pushRestoredIncome = (
+                    list: OtherIncome[],
+                    rec: OtherIncome | undefined,
+                  ) => {
+                    if (!rec) return list;
+                    return [...list.filter((i) => i.id !== rec.id), { ...rec, deletedAt: null }];
+                  };
+                  const pushRestoredExpense = (
+                    list: Expense[],
+                    rec: Expense | undefined,
+                  ) => {
+                    if (!rec) return list;
+                    return [...list.filter((e) => e.id !== rec.id), { ...rec, deletedAt: null }];
+                  };
+
+                  const simulateObCashAfter = (
+                    resolution: 'keep_local' | 'keep_remote',
+                    remoteAction: 'restore_source' | 'keep_retired',
+                  ): number | null => {
+                    if (!localOb || !remoteOb) return null;
+                    let simObs = openingBalances.filter((o) => o.id !== localOb.id);
+                    let simIncomes = [...otherIncomes];
+                    let simExpenses = [...expenses];
+
+                    if (resolution === 'keep_remote') {
+                      if (!obMeta?.isRemotePlaceholder) {
+                        simObs = simObs.filter((o) => o.id !== remoteOb.id);
+                        simObs.push({ ...remoteOb });
+                      }
+                      if (localOb.convertedFromId && !c.remoteSourceDeleted) {
+                        if (localOb.convertedFromType === 'income') {
+                          simIncomes = pushRestoredIncome(
+                            simIncomes,
+                            (c.remoteSourceRecord as OtherIncome | undefined) ??
+                              (localObSrc as OtherIncome | undefined),
+                          );
+                        } else {
+                          simExpenses = pushRestoredExpense(
+                            simExpenses,
+                            (c.remoteSourceRecord as Expense | undefined) ??
+                              (localObSrc as Expense | undefined),
+                          );
+                        }
+                      }
+                    } else {
+                      simObs = simObs.filter((o) => o.id !== remoteOb.id);
+                      simObs.push({ ...localOb, deletedAt: localOb.deletedAt ?? null });
+                      if (
+                        obMeta?.isCompetingRemote &&
+                        remoteOb.convertedFromId &&
+                        remoteAction === 'restore_source'
+                      ) {
+                        if (remoteOb.convertedFromType === 'income') {
+                          simIncomes = pushRestoredIncome(
+                            simIncomes,
+                            conflictSourceRecords?.incMap.get(remoteOb.convertedFromId),
+                          );
+                        } else {
+                          simExpenses = pushRestoredExpense(
+                            simExpenses,
+                            conflictSourceRecords?.expMap.get(remoteOb.convertedFromId),
+                          );
+                        }
+                      }
+                    }
+
+                    return calculateCashBalancePosition(accounts, simExpenses, simIncomes, {
+                      loans,
+                      repayments: loanRepayments,
+                      allocations: accountFundingAllocations,
+                      trades: accountTrades,
+                      openingBalances: simObs,
+                    }).availableCashMinor;
+                  };
+
+                  const previewAfterCash =
+                    activePendingConfirm && isObConflict
+                      ? simulateObCashAfter(
+                          activePendingConfirm.resolution,
+                          activePendingConfirm.competingRemoteSourceAction,
+                        )
+                      : null;
+
+                  const handleClickResolution = (res: 'keep_local' | 'keep_remote') => {
+                    setConflictError(null);
+                    if (isObConflict && obMeta) {
+                      const needsConfirm =
+                        res === 'keep_local'
+                          ? obMeta.requiresConfirmOnKeepLocal
+                          : obMeta.requiresConfirmOnKeepRemote ||
+                            obMeta.hasLocalConversion;
+                      if (needsConfirm) {
+                        setPendingObResolution({
+                          conflictId: c.id,
+                          resolution: res,
+                          competingRemoteSourceAction: 'restore_source',
+                        });
+                        return;
+                      }
+                    }
+                    void resolveSyncConflict(c.id, res, activeDb).catch((err: unknown) => {
+                      setConflictError(
+                        err instanceof Error
+                          ? err.message
+                          : 'Unable to resolve sync conflict.',
+                      );
+                    });
+                  };
+
                   return (
                     <div
                       key={c.id}
@@ -401,6 +577,33 @@ export function SettingsModal() {
                           {c.reason}
                         </p>
                       )}
+                      {isObConflict && localOb && remoteOb && (
+                        <div className="mt-1.5 flex flex-wrap gap-1.5 text-[10px] font-semibold">
+                          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                            Mine:{' '}
+                            {localOb.convertedFromType === 'income'
+                              ? 'Converted Income'
+                              : localOb.convertedFromType === 'expense'
+                                ? 'Converted Expense'
+                                : 'Standalone Balance'}
+                          </span>
+                          {!obMeta?.isRemotePlaceholder && (
+                            <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-emerald-700 dark:text-emerald-300">
+                              Cloud:{' '}
+                              {remoteOb.convertedFromType === 'income'
+                                ? 'Converted Income'
+                                : remoteOb.convertedFromType === 'expense'
+                                  ? 'Converted Expense'
+                                  : 'Standalone Balance'}
+                            </span>
+                          )}
+                          {c.remoteSourceDeleted && (
+                            <span className="rounded-full bg-rose-500/15 px-2 py-0.5 text-rose-700 dark:text-rose-300">
+                              Original Record Deleted on Cloud
+                            </span>
+                          )}
+                        </div>
+                      )}
                       <div className="mt-1.5 grid grid-cols-2 gap-2 text-[11px] text-slate-600 dark:text-slate-300">
                         <div className="min-w-0 rounded-lg bg-slate-100 p-2 dark:bg-slate-800">
                           <span className="block font-medium">This Device</span>
@@ -411,44 +614,140 @@ export function SettingsModal() {
                           <span className="tabular-nums break-words">{formatCurrency(remoteAmount)}</span>
                         </div>
                       </div>
-                      <div className="mt-2 grid grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setConflictError(null);
-                            void resolveSyncConflict(c.id, 'keep_local', activeDb).catch(
-                              (err: unknown) => {
-                                setConflictError(
-                                  err instanceof Error
-                                    ? err.message
-                                    : 'Unable to keep local version.',
-                                );
-                              },
-                            );
-                          }}
-                          className="min-h-[40px] rounded-lg bg-slate-900 px-2 font-semibold text-white dark:bg-slate-700"
-                        >
-                          Keep Mine
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setConflictError(null);
-                            void resolveSyncConflict(c.id, 'keep_remote', activeDb).catch(
-                              (err: unknown) => {
-                                setConflictError(
-                                  err instanceof Error
-                                    ? err.message
-                                    : 'Unable to keep cloud version.',
-                                );
-                              },
-                            );
-                          }}
-                          className="min-h-[40px] rounded-lg bg-emerald-600 px-2 font-semibold text-white"
-                        >
-                          Keep Cloud
-                        </button>
-                      </div>
+
+                      {activePendingConfirm && obMeta ? (
+                        <div className="mt-2.5 space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-2.5 text-[11px]">
+                          <p className="font-semibold text-amber-900 dark:text-amber-200">
+                            Confirm Financial Impact (
+                            {activePendingConfirm.resolution === 'keep_local'
+                              ? 'Keep Mine'
+                              : 'Keep Cloud'}
+                            )
+                          </p>
+                          <p className="text-slate-700 dark:text-slate-300">
+                            {activePendingConfirm.resolution === 'keep_local'
+                              ? obMeta.turnsIntoStandaloneOnKeepLocal
+                                ? 'The original transaction was deleted on the cloud. Confirming will keep this balance as a standalone Opening Balance cash injection rather than a linked conversion.'
+                                : obMeta.replacesCompetingConversionOnKeepLocal
+                                  ? 'Keeping your pending conversion preserves its original transaction link and replaces the competing cloud Opening Balance.'
+                                  : 'Confirming applies your local Opening Balance changes.'
+                              : c.remoteSourceDeleted
+                                ? 'The original record was deleted on the cloud. Confirming removes this pending conversion.'
+                                : 'Keeping the cloud version will cancel this pending conversion and restore the original income or expense record.'}
+                          </p>
+
+                          {activePendingConfirm.resolution === 'keep_local' &&
+                            obMeta.requiresRemoteSourceActionOnKeepLocal && (
+                              <div className="space-y-1">
+                                <p className="font-medium text-slate-800 dark:text-slate-200">
+                                  What should happen to the competing cloud conversion&apos;s source record?
+                                </p>
+                                <div className="grid grid-cols-2 gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setPendingObResolution({
+                                        ...activePendingConfirm,
+                                        competingRemoteSourceAction: 'restore_source',
+                                      })
+                                    }
+                                    className={`rounded-lg border px-2 py-1.5 font-semibold transition ${
+                                      activePendingConfirm.competingRemoteSourceAction ===
+                                      'restore_source'
+                                        ? 'border-emerald-600 bg-emerald-600 text-white'
+                                        : 'border-slate-300 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                                    }`}
+                                  >
+                                    Restore Cloud Source
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setPendingObResolution({
+                                        ...activePendingConfirm,
+                                        competingRemoteSourceAction: 'keep_retired',
+                                      })
+                                    }
+                                    className={`rounded-lg border px-2 py-1.5 font-semibold transition ${
+                                      activePendingConfirm.competingRemoteSourceAction ===
+                                      'keep_retired'
+                                        ? 'border-rose-600 bg-rose-600 text-white'
+                                        : 'border-slate-300 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                                    }`}
+                                  >
+                                    Keep Cloud Retired
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+
+                          {previewAfterCash !== null && (
+                            <div className="flex items-center justify-between rounded-lg bg-white/80 px-2.5 py-1.5 font-semibold text-slate-800 dark:bg-slate-900/70 dark:text-slate-200">
+                              <span>Available Cash Effect</span>
+                              <span className="tabular-nums">
+                                {formatCurrency(cashPosition.availableCashMinor)} →{' '}
+                                {formatCurrency(previewAfterCash)}
+                              </span>
+                            </div>
+                          )}
+
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setPendingObResolution(null)}
+                              className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-2 font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConflictError(null);
+                                void resolveSyncConflict(
+                                  c.id,
+                                  activePendingConfirm.resolution,
+                                  activeDb,
+                                  {
+                                    confirmSemanticChange: true,
+                                    competingRemoteSourceAction:
+                                      obMeta.requiresRemoteSourceActionOnKeepLocal
+                                        ? activePendingConfirm.competingRemoteSourceAction
+                                        : undefined,
+                                  },
+                                )
+                                  .then(() => setPendingObResolution(null))
+                                  .catch((err: unknown) => {
+                                    setConflictError(
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'Unable to resolve sync conflict.',
+                                    );
+                                  });
+                              }}
+                              className="min-h-[36px] rounded-lg bg-amber-600 px-2 font-semibold text-white"
+                            >
+                              Confirm & Apply
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="mt-2 grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleClickResolution('keep_local')}
+                            className="min-h-[40px] rounded-lg bg-slate-900 px-2 font-semibold text-white dark:bg-slate-700"
+                          >
+                            Keep Mine
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleClickResolution('keep_remote')}
+                            className="min-h-[40px] rounded-lg bg-emerald-600 px-2 font-semibold text-white"
+                          >
+                            Keep Cloud
+                          </button>
+                        </div>
+                      )}
                     </div>
                   );
                 })}

@@ -2,6 +2,31 @@
 
 All notable changes to **Évann Finance** are documented in this file.
 
+## [1.0.5] - 2026-12-07
+
+### Added
+- **Real-Time Available Cash Balance & Immediate Deductions**:
+  - Added the primary **Available Cash Balance** dashboard card answering *"How much money do I actually have left right now?"* across every inflow and outflow (`Opening Balances + Sales Revenue + Trade Cash Received + Other Income + Loans Received − CODM Purchases − Trade Cash Paid − Reselling Supplier Costs − Loan Repayments − Personal Expenses`).
+  - Deducts CODM account purchases and personal expenses immediately from available cash upon purchase/entry (regardless of whether accounts have sold), supports negative cash balances without artificial blocking, and avoids double-counting realized CODM profit on top of full sale proceeds.
+  - Excludes future-dated entries from current **Available Cash** until their effective timestamp arrives while displaying scheduled future transaction count and net delta.
+- **Opening Balance Management & Date Semantics**:
+  - Added `OpeningBalanceModal` supporting signed starting cash baselines (`+ Surplus`, `0`, or `− Deficit`), effective date/time, and live **Current → Resulting Available Cash** preview.
+  - Added pre-effective historical transaction detection (`calculatePreEffectiveCashSummary`) with a one-tap `"Match Actual Cash at Date (Avoid Double-Counting)"` reconciliation helper to prevent accidental double-counting against transactions recorded prior to `effectiveAt`.
+- **Automatic Monthly & Yearly Cash Carry-Forward**:
+  - Upgraded `calculateMonthlySummary` and `calculateYearlySummary` to dynamically carry cumulative closing cash forward (`priorCarryForwardMinor`, `openingCashBalanceMinor`, and `closingCashBalanceMinor`) across prior months and calendar years.
+- **Manual Income & Expense Conversion + Explicit Reversal**:
+  - Added **Convert Existing** workflow converting an existing `Other Income` (e.g., carried previous-month cash) or mislogged `Expense` atomically into an Opening Balance with live Before → After Cash Balance, Earned Income/Expense, and Net Monthly Earnings previews (zero automatic conversion of user records).
+  - Added explicit two-choice removal flow for converted opening balances: **Reverse Conversion (Restore Original Income / Expense)** vs **Delete Permanently (Keep Original Retired)**.
+- **Financial Position Reporting**:
+  - Extended Dashboard and Reports with **Net Financial Position** (`Available Cash + Unsold Inventory − Outstanding Loan Debt`), separating liquid cash, inventory carrying cost, and interest-free loan debt cleanly.
+- **Database Migration & Security (`007_add_opening_balances.sql` + Dexie v6)**:
+  - Added `public.opening_balances` (enforcing at most one active opening balance per user via partial unique index) and append-only `public.opening_balance_operations` ledger (`primary key (user_id, operation_id)`).
+  - Added `public.evann_utc_iso` canonical UTC timestamp normalization and 4 transactional `SECURITY DEFINER` RPCs (`sync_upsert_opening_balance`, `sync_convert_to_opening_balance`, `sync_delete_opening_balance`, `sync_reverse_opening_balance_conversion`) enforcing full conversion source payload verification, delete/reverse operation ID validation, superseded-history rejection, stale-client triggers blocking resurrection of converted source rows even after permanent deletion, and `auth.users ON DELETE CASCADE` cleanup.
+
+### Changed
+- **Offline Synchronization & Conflict Integrity**: Added deletion-before-creation ordering in `syncOpeningBalances`, post-commit conversion retry reconciliation, interrupted competing replacement recovery guards, soft-deleted source lookup in `SettingsModal`, and explicit semantic-change confirmation (`confirmSemanticChange` + `competingRemoteSourceAction` + live **Available Cash Effect** preview) when resolving competing conversion or remotely deleted source conflicts.
+- **Backup & Recovery**: Bumped JSON backup schema to `schemaVersion: 5` (`openingBalances` + `conversionReversedAt`), preserving backward compatibility with `v1`–`v4` backups.
+
 ## [1.0.4] - 2026-12-07
 
 ### Added

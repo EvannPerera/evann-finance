@@ -48,10 +48,24 @@ export function isInLocalYear(timestamp: string, year: number): boolean {
 }
 
 /**
+ * Returns the inclusive start timestamp (ms) of the given local month.
+ */
+export function getLocalMonthStartMs(year: number, month: number): number {
+  return new Date(year, month - 1, 1, 0, 0, 0, 0).getTime();
+}
+
+/**
  * Returns the inclusive end timestamp (ms) of the given local month.
  */
 export function getLocalMonthEndMs(year: number, month: number): number {
   return new Date(year, month, 0, 23, 59, 59, 999).getTime();
+}
+
+/**
+ * Returns the inclusive start timestamp (ms) of the given local year.
+ */
+export function getLocalYearStartMs(year: number): number {
+  return new Date(year, 0, 1, 0, 0, 0, 0).getTime();
 }
 
 /**

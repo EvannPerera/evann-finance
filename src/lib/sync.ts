@@ -13,6 +13,7 @@ import type {
   FundingSource,
   Loan,
   LoanRepayment,
+  OpeningBalance,
   OtherIncome,
   SyncConflict,
   SyncEntityRecord,
@@ -23,6 +24,7 @@ export interface RemoteDataset {
   accounts: CodmAccount[];
   expenses: Expense[];
   otherIncomes: OtherIncome[];
+  openingBalances?: OpeningBalance[];
   loans: Loan[];
   loanRepayments: LoanRepayment[];
   accountFundingAllocations: AccountFundingAllocation[];
@@ -84,6 +86,33 @@ export interface RemoteSyncAdapter {
       trade: AccountTrade;
     },
   ): Promise<UpdateAccountTradeMetadataRemoteResult>;
+  upsertOpeningBalance?(
+    userId: string,
+    record: OpeningBalance,
+  ): Promise<OpeningBalance>;
+  convertToOpeningBalance?(
+    userId: string,
+    params: {
+      openingBalance: OpeningBalance;
+      sourceRecord?: OtherIncome | Expense;
+    },
+  ): Promise<{
+    openingBalance: OpeningBalance;
+    sourceRecord?: OtherIncome | Expense;
+  }>;
+  deleteOpeningBalance?(
+    userId: string,
+    record: OpeningBalance,
+  ): Promise<OpeningBalance>;
+  reverseOpeningBalanceConversion?(
+    userId: string,
+    params: {
+      openingBalance: OpeningBalance;
+    },
+  ): Promise<{
+    openingBalance: OpeningBalance;
+    sourceRecord?: OtherIncome | Expense;
+  }>;
 }
 
 interface AccountRow {
@@ -180,6 +209,22 @@ interface AccountTradeRow {
   estimated_incoming_value_minor: number | null;
   notes: string;
   traded_at: string;
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+  version: number;
+}
+
+interface OpeningBalanceRow {
+  id: string;
+  user_id: string;
+  amount_minor: number;
+  effective_at: string;
+  remark: string;
+  operation_id: string;
+  converted_from_type: 'income' | 'expense' | null;
+  converted_from_id: string | null;
+  conversion_reversed_at?: string | null;
   created_at: string;
   updated_at: string;
   deleted_at: string | null;
@@ -404,14 +449,35 @@ function fromAccountTradeRow(row: AccountTradeRow): AccountTrade {
   };
 }
 
+function fromOpeningBalanceRow(row: OpeningBalanceRow): OpeningBalance {
+  return {
+    id: row.id,
+    amountMinor: Number(row.amount_minor),
+    effectiveAt: normalizeIso(row.effective_at),
+    remark: row.remark ?? '',
+    operationId: row.operation_id,
+    convertedFromType: row.converted_from_type ?? null,
+    convertedFromId: row.converted_from_id ?? null,
+    conversionReversedAt: normalizeNullableIso(row.conversion_reversed_at ?? null),
+    createdAt: normalizeIso(row.created_at),
+    updatedAt: normalizeIso(row.updated_at),
+    deletedAt: normalizeNullableIso(row.deleted_at),
+    version: Number(row.version),
+    syncStatus: 'synced',
+    lastSyncedAt: new Date().toISOString(),
+    serverVersion: Number(row.version),
+  };
+}
+
 export function createSupabaseSyncAdapter(client: SupabaseClient): RemoteSyncAdapter {
   return {
     async fetchAll(userId: string): Promise<RemoteDataset> {
-      const [accRes, expRes, incRes, loanRes, repRes, allocRes, tradeRes] =
+      const [accRes, expRes, incRes, obRes, loanRes, repRes, allocRes, tradeRes] =
         await Promise.all([
           client.from('codm_accounts').select('*').eq('user_id', userId),
           client.from('expenses').select('*').eq('user_id', userId),
           client.from('other_incomes').select('*').eq('user_id', userId),
+          client.from('opening_balances').select('*').eq('user_id', userId),
           client.from('loans').select('*').eq('user_id', userId),
           client.from('loan_repayments').select('*').eq('user_id', userId),
           client.from('account_funding_allocations').select('*').eq('user_id', userId),
@@ -421,6 +487,7 @@ export function createSupabaseSyncAdapter(client: SupabaseClient): RemoteSyncAda
       if (accRes.error) throw new Error(accRes.error.message);
       if (expRes.error) throw new Error(expRes.error.message);
       if (incRes.error) throw new Error(incRes.error.message);
+      if (obRes.error) throw new Error(obRes.error.message);
       if (loanRes.error) throw new Error(loanRes.error.message);
       if (repRes.error) throw new Error(repRes.error.message);
       if (allocRes.error) throw new Error(allocRes.error.message);
@@ -434,6 +501,9 @@ export function createSupabaseSyncAdapter(client: SupabaseClient): RemoteSyncAda
         accounts,
         expenses: ((expRes.data ?? []) as LedgerRow[]).map(fromLedgerRow),
         otherIncomes: ((incRes.data ?? []) as LedgerRow[]).map(fromLedgerRow),
+        openingBalances: ((obRes.data ?? []) as OpeningBalanceRow[]).map(
+          fromOpeningBalanceRow,
+        ),
         loans: ((loanRes.data ?? []) as LoanRow[]).map(fromLoanRow),
         loanRepayments: ((repRes.data ?? []) as LoanRepaymentRow[]).map(
           fromLoanRepaymentRow,
@@ -684,6 +754,109 @@ export function createSupabaseSyncAdapter(client: SupabaseClient): RemoteSyncAda
         incomingAccount: mappedIn,
       };
     },
+
+    async upsertOpeningBalance(
+      _userId: string,
+      record: OpeningBalance,
+    ): Promise<OpeningBalance> {
+      const data = await withTransientLockRetry(async () =>
+        client.rpc('sync_upsert_opening_balance', {
+          p_id: record.id,
+          p_amount_minor: record.amountMinor,
+          p_effective_at: record.effectiveAt,
+          p_remark: record.remark ?? '',
+          p_operation_id: record.operationId,
+          p_created_at: record.createdAt,
+          p_updated_at: record.updatedAt,
+          p_expected_server_version: record.serverVersion,
+        }),
+      );
+      const res = data as { opening_balance: OpeningBalanceRow };
+      return fromOpeningBalanceRow(res.opening_balance);
+    },
+
+    async convertToOpeningBalance(
+      _userId: string,
+      params: {
+        openingBalance: OpeningBalance;
+        sourceRecord?: OtherIncome | Expense;
+      },
+    ): Promise<{
+      openingBalance: OpeningBalance;
+      sourceRecord?: OtherIncome | Expense;
+    }> {
+      const { openingBalance, sourceRecord } = params;
+      if (!openingBalance.convertedFromType || !openingBalance.convertedFromId) {
+        throw new Error('Opening balance conversion missing source reference.');
+      }
+      const data = await withTransientLockRetry(async () =>
+        client.rpc('sync_convert_to_opening_balance', {
+          p_id: openingBalance.id,
+          p_source_type: openingBalance.convertedFromType,
+          p_source_id: openingBalance.convertedFromId,
+          p_amount_minor: openingBalance.amountMinor,
+          p_effective_at: openingBalance.effectiveAt,
+          p_remark: openingBalance.remark ?? '',
+          p_operation_id: openingBalance.operationId,
+          p_created_at: openingBalance.createdAt,
+          p_updated_at: openingBalance.updatedAt,
+          p_expected_source_version: sourceRecord?.serverVersion ?? null,
+          p_source_remark: sourceRecord?.remark ?? null,
+          p_source_amount_minor: sourceRecord?.amountMinor ?? null,
+          p_source_occurred_at: sourceRecord?.occurredAt ?? null,
+        }),
+      );
+      const res = data as {
+        opening_balance: OpeningBalanceRow;
+        source_record?: LedgerRow | null;
+      };
+      return {
+        openingBalance: fromOpeningBalanceRow(res.opening_balance),
+        sourceRecord: res.source_record ? fromLedgerRow(res.source_record) : undefined,
+      };
+    },
+
+    async deleteOpeningBalance(
+      _userId: string,
+      record: OpeningBalance,
+    ): Promise<OpeningBalance> {
+      const data = await withTransientLockRetry(async () =>
+        client.rpc('sync_delete_opening_balance', {
+          p_id: record.id,
+          p_operation_id: record.operationId,
+          p_deleted_at: record.deletedAt,
+          p_expected_server_version: record.serverVersion,
+        }),
+      );
+      const res = data as { opening_balance: OpeningBalanceRow };
+      return fromOpeningBalanceRow(res.opening_balance);
+    },
+
+    async reverseOpeningBalanceConversion(
+      _userId: string,
+      params: { openingBalance: OpeningBalance },
+    ): Promise<{
+      openingBalance: OpeningBalance;
+      sourceRecord?: OtherIncome | Expense;
+    }> {
+      const { openingBalance } = params;
+      const data = await withTransientLockRetry(async () =>
+        client.rpc('sync_reverse_opening_balance_conversion', {
+          p_id: openingBalance.id,
+          p_operation_id: openingBalance.operationId,
+          p_reversed_at: openingBalance.conversionReversedAt ?? openingBalance.deletedAt,
+          p_expected_server_version: openingBalance.serverVersion,
+        }),
+      );
+      const res = data as {
+        opening_balance: OpeningBalanceRow;
+        source_record?: LedgerRow | null;
+      };
+      return {
+        openingBalance: fromOpeningBalanceRow(res.opening_balance),
+        sourceRecord: res.source_record ? fromLedgerRow(res.source_record) : undefined,
+      };
+    },
   };
 }
 
@@ -745,6 +918,18 @@ function ledgerEqual(a: Expense | OtherIncome, b: Expense | OtherIncome): boolea
     a.remark === b.remark &&
     a.amountMinor === b.amountMinor &&
     sameTimestamp(a.occurredAt, b.occurredAt) &&
+    sameTimestamp(a.deletedAt, b.deletedAt)
+  );
+}
+
+function openingBalancesEqual(a: OpeningBalance, b: OpeningBalance): boolean {
+  return (
+    a.amountMinor === b.amountMinor &&
+    sameTimestamp(a.effectiveAt, b.effectiveAt) &&
+    (a.remark ?? '') === (b.remark ?? '') &&
+    (a.convertedFromType ?? null) === (b.convertedFromType ?? null) &&
+    (a.convertedFromId ?? null) === (b.convertedFromId ?? null) &&
+    sameTimestamp(a.conversionReversedAt ?? null, b.conversionReversedAt ?? null) &&
     sameTimestamp(a.deletedAt, b.deletedAt)
   );
 }
@@ -2076,9 +2261,473 @@ async function syncAccountTrades(
   return { pushed, pulled, conflicts, errors };
 }
 
+export interface ResolveSyncConflictOptions {
+  confirmSemanticChange?: boolean;
+  competingRemoteSourceAction?: 'restore_source' | 'keep_retired';
+}
+
+export interface OpeningBalanceConflictMeta {
+  isCompetingRemote: boolean;
+  isRemotePlaceholder: boolean;
+  hasLocalConversion: boolean;
+  hasRemoteConversion: boolean;
+  restoresPendingConversionOnKeepRemote: boolean;
+  turnsIntoStandaloneOnKeepLocal: boolean;
+  replacesCompetingConversionOnKeepLocal: boolean;
+  requiresRemoteSourceActionOnKeepLocal: boolean;
+  remoteSourceEditedAmount: boolean;
+  requiresConfirmOnKeepLocal: boolean;
+  requiresConfirmOnKeepRemote: boolean;
+}
+
+export function getOpeningBalanceConflictMeta(
+  conflict: SyncConflict,
+  localSourceAmountMinor?: number | null,
+): OpeningBalanceConflictMeta {
+  const localOb = conflict.localRecord as OpeningBalance;
+  const remoteOb = conflict.remoteRecord as OpeningBalance;
+  const isCompetingRemote = remoteOb.id !== localOb.id && !remoteOb.deletedAt;
+  const isRemotePlaceholder =
+    remoteOb.id === localOb.id && localOb.serverVersion === null;
+  const hasLocalConversion = Boolean(
+    localOb.convertedFromId && localOb.convertedFromType,
+  );
+  const hasRemoteConversion = Boolean(
+    remoteOb.convertedFromId && remoteOb.convertedFromType,
+  );
+  const restoresPendingConversionOnKeepRemote = Boolean(
+    hasLocalConversion &&
+      !conflict.remoteSourceDeleted &&
+      (localOb.serverVersion === null || isCompetingRemote),
+  );
+  const turnsIntoStandaloneOnKeepLocal = Boolean(
+    hasLocalConversion && conflict.remoteSourceDeleted,
+  );
+  const replacesCompetingConversionOnKeepLocal = Boolean(
+    isCompetingRemote && (hasLocalConversion || hasRemoteConversion),
+  );
+  const requiresRemoteSourceActionOnKeepLocal = Boolean(
+    isCompetingRemote && hasRemoteConversion,
+  );
+  const remoteSourceEditedAmount = Boolean(
+    !conflict.remoteSourceDeleted &&
+      hasLocalConversion &&
+      conflict.remoteSourceRecord &&
+      localSourceAmountMinor !== undefined &&
+      localSourceAmountMinor !== null &&
+      localSourceAmountMinor !== conflict.remoteSourceRecord.amountMinor,
+  );
+
+  return {
+    isCompetingRemote,
+    isRemotePlaceholder,
+    hasLocalConversion,
+    hasRemoteConversion,
+    restoresPendingConversionOnKeepRemote,
+    turnsIntoStandaloneOnKeepLocal,
+    replacesCompetingConversionOnKeepLocal,
+    requiresRemoteSourceActionOnKeepLocal,
+    remoteSourceEditedAmount,
+    requiresConfirmOnKeepLocal:
+      turnsIntoStandaloneOnKeepLocal ||
+      replacesCompetingConversionOnKeepLocal ||
+      remoteSourceEditedAmount,
+    requiresConfirmOnKeepRemote: restoresPendingConversionOnKeepRemote,
+  };
+}
+
+function isOpeningBalanceConflictError(msg: string): boolean {
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes('concurrency conflict') ||
+    lower.includes('opening balance conflict') ||
+    lower.includes('already exists') ||
+    lower.includes('already deleted') ||
+    lower.includes('already been deleted') ||
+    lower.includes('already reversed') ||
+    lower.includes('already been reversed') ||
+    lower.includes('permanently deleted') ||
+    lower.includes('already converted') ||
+    lower.includes('cannot be reactivated') ||
+    lower.includes('no longer exists')
+  );
+}
+
+async function syncOpeningBalances(
+  userId: string,
+  adapter: RemoteSyncAdapter,
+  remoteOpeningBalances: OpeningBalance[],
+  remoteIncomes: OtherIncome[],
+  remoteExpenses: Expense[],
+  database: EvannFinanceDB,
+  now: string,
+): Promise<{
+  pushed: number;
+  pulled: number;
+  errors: string[];
+  protectedIncomeIds: Set<string>;
+  protectedExpenseIds: Set<string>;
+}> {
+  let pushed = 0;
+  let pulled = 0;
+  const errors: string[] = [];
+  const protectedIncomeIds = new Set<string>();
+  const protectedExpenseIds = new Set<string>();
+
+  const protectSource = (ob: OpeningBalance) => {
+    if (!ob.convertedFromId || !ob.convertedFromType) return;
+    if (ob.convertedFromType === 'income') protectedIncomeIds.add(ob.convertedFromId);
+    else protectedExpenseIds.add(ob.convertedFromId);
+  };
+
+  // Push deletions & reversals BEFORE new creations/conversions so single-active replacement works in one sync pass.
+  const localRows = [...(await database.openingBalances.toArray())].sort(
+    (a, b) => Number(b.deletedAt !== null) - Number(a.deletedAt !== null),
+  );
+  const remoteMap = new Map(remoteOpeningBalances.map((r) => [r.id, r]));
+  const getRemoteActiveOb = () =>
+    Array.from(remoteMap.values()).find((r) => !r.deletedAt) ?? null;
+  const findRemoteSource = (ob: OpeningBalance): OtherIncome | Expense | undefined => {
+    if (!ob.convertedFromId || !ob.convertedFromType) return undefined;
+    return ob.convertedFromType === 'income'
+      ? remoteIncomes.find((i) => i.id === ob.convertedFromId)
+      : remoteExpenses.find((e) => e.id === ob.convertedFromId);
+  };
+
+  for (const local of localRows) {
+    if (local.syncStatus === 'conflict') {
+      protectSource(local);
+      continue;
+    }
+    const remote = remoteMap.get(local.id);
+
+    if (local.syncStatus === 'pending') {
+      if (local.deletedAt !== null) {
+        if (local.conversionReversedAt && local.convertedFromId && local.convertedFromType) {
+          if (!remote && local.serverVersion === null) {
+            await database.openingBalances.put({
+              ...local,
+              syncStatus: 'synced',
+              lastSyncedAt: now,
+            });
+            continue;
+          }
+          if (!adapter.reverseOpeningBalanceConversion) continue;
+          try {
+            const res = await adapter.reverseOpeningBalanceConversion(userId, {
+              openingBalance: local,
+            });
+            await database.transaction(
+              'rw',
+              [database.openingBalances, database.otherIncomes, database.expenses],
+              async () => {
+                await database.openingBalances.put({
+                  ...res.openingBalance,
+                  lastSyncedAt: now,
+                });
+                if (res.sourceRecord) {
+                  if (local.convertedFromType === 'income') {
+                    await database.otherIncomes.put({
+                      ...(res.sourceRecord as OtherIncome),
+                      lastSyncedAt: now,
+                    });
+                  } else {
+                    await database.expenses.put({
+                      ...(res.sourceRecord as Expense),
+                      lastSyncedAt: now,
+                    });
+                  }
+                }
+              },
+            );
+            remoteMap.set(res.openingBalance.id, res.openingBalance);
+            if (res.sourceRecord) {
+              if (local.convertedFromType === 'income') {
+                const idx = remoteIncomes.findIndex((i) => i.id === res.sourceRecord!.id);
+                if (idx >= 0) remoteIncomes[idx] = res.sourceRecord as OtherIncome;
+                else remoteIncomes.push(res.sourceRecord as OtherIncome);
+              } else {
+                const idx = remoteExpenses.findIndex((e) => e.id === res.sourceRecord!.id);
+                if (idx >= 0) remoteExpenses[idx] = res.sourceRecord as Expense;
+                else remoteExpenses.push(res.sourceRecord as Expense);
+              }
+            }
+            pushed += 1;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const remoteSrc = findRemoteSource(local);
+            if (remote && isOpeningBalanceConflictError(msg)) {
+              protectSource(local);
+              await database.transaction(
+                'rw',
+                [database.openingBalances, database.syncConflicts],
+                async () => {
+                  await database.openingBalances.put({ ...local, syncStatus: 'conflict' });
+                  await database.syncConflicts.put({
+                    id: `opening_balance:${local.id}`,
+                    entityType: 'opening_balance',
+                    entityId: local.id,
+                    localRecord: { ...local, syncStatus: 'conflict' },
+                    remoteRecord: remote,
+                    remoteSourceRecord: remoteSrc ?? null,
+                    remoteSourceVersion: remoteSrc?.version ?? null,
+                    remoteSourceDeleted: remoteSrc ? remoteSrc.deletedAt !== null : false,
+                    detectedAt: now,
+                    reason: msg,
+                  });
+                },
+              );
+            } else {
+              errors.push(msg);
+            }
+          }
+          continue;
+        }
+
+        if (!remote && local.serverVersion === null) {
+          await database.openingBalances.put({
+            ...local,
+            syncStatus: 'synced',
+            lastSyncedAt: now,
+          });
+          continue;
+        }
+        if (!adapter.deleteOpeningBalance) continue;
+        try {
+          const synced = await adapter.deleteOpeningBalance(userId, local);
+          await database.openingBalances.put({ ...synced, lastSyncedAt: now });
+          remoteMap.set(synced.id, synced);
+          pushed += 1;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const remoteSrc = findRemoteSource(local);
+          if (remote && isOpeningBalanceConflictError(msg)) {
+            protectSource(local);
+            await database.transaction(
+              'rw',
+              [database.openingBalances, database.syncConflicts],
+              async () => {
+                await database.openingBalances.put({ ...local, syncStatus: 'conflict' });
+                await database.syncConflicts.put({
+                  id: `opening_balance:${local.id}`,
+                  entityType: 'opening_balance',
+                  entityId: local.id,
+                  localRecord: { ...local, syncStatus: 'conflict' },
+                  remoteRecord: remote,
+                  remoteSourceRecord: remoteSrc ?? null,
+                  remoteSourceVersion: remoteSrc?.version ?? null,
+                  remoteSourceDeleted: remoteSrc ? remoteSrc.deletedAt !== null : false,
+                  detectedAt: now,
+                  reason: msg,
+                });
+              },
+            );
+          } else {
+            errors.push(msg);
+          }
+        }
+        continue;
+      }
+
+      if (errors.length > 0) {
+        // Do not push active creations/conversions while a preceding deletion/reversal failed transiently.
+        continue;
+      }
+
+      if (
+        local.convertedFromId !== null &&
+        local.convertedFromType !== null &&
+        local.serverVersion === null &&
+        (!remote || remote.operationId === local.operationId)
+      ) {
+        if (!adapter.convertToOpeningBalance) continue;
+        const sourceRecord =
+          local.convertedFromType === 'income'
+            ? await database.otherIncomes.get(local.convertedFromId)
+            : await database.expenses.get(local.convertedFromId);
+
+        try {
+          const res = await adapter.convertToOpeningBalance(userId, {
+            openingBalance: local,
+            sourceRecord,
+          });
+          await database.transaction(
+            'rw',
+            [database.openingBalances, database.otherIncomes, database.expenses],
+            async () => {
+              await database.openingBalances.put({
+                ...res.openingBalance,
+                lastSyncedAt: now,
+              });
+              if (res.sourceRecord) {
+                if (local.convertedFromType === 'income') {
+                  await database.otherIncomes.put({
+                    ...(res.sourceRecord as OtherIncome),
+                    lastSyncedAt: now,
+                  });
+                } else {
+                  await database.expenses.put({
+                    ...(res.sourceRecord as Expense),
+                    lastSyncedAt: now,
+                  });
+                }
+              }
+            },
+          );
+          remoteMap.set(res.openingBalance.id, res.openingBalance);
+          if (res.sourceRecord) {
+            if (local.convertedFromType === 'income') {
+              const idx = remoteIncomes.findIndex((i) => i.id === res.sourceRecord!.id);
+              if (idx >= 0) remoteIncomes[idx] = res.sourceRecord as OtherIncome;
+              else remoteIncomes.push(res.sourceRecord as OtherIncome);
+            } else {
+              const idx = remoteExpenses.findIndex((e) => e.id === res.sourceRecord!.id);
+              if (idx >= 0) remoteExpenses[idx] = res.sourceRecord as Expense;
+              else remoteExpenses.push(res.sourceRecord as Expense);
+            }
+          }
+          pushed += 1;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const competingRemote = remote ?? getRemoteActiveOb() ?? local;
+          const remoteSrc = findRemoteSource(local);
+          if (isOpeningBalanceConflictError(msg)) {
+            protectSource(local);
+            await database.transaction(
+              'rw',
+              [database.openingBalances, database.syncConflicts],
+              async () => {
+                await database.openingBalances.put({ ...local, syncStatus: 'conflict' });
+                await database.syncConflicts.put({
+                  id: `opening_balance:${local.id}`,
+                  entityType: 'opening_balance',
+                  entityId: local.id,
+                  localRecord: { ...local, syncStatus: 'conflict' },
+                  remoteRecord: competingRemote,
+                  remoteSourceRecord: remoteSrc ?? null,
+                  remoteSourceVersion: remoteSrc?.version ?? null,
+                  remoteSourceDeleted: remoteSrc ? remoteSrc.deletedAt !== null : false,
+                  detectedAt: now,
+                  reason: msg,
+                });
+              },
+            );
+          } else {
+            errors.push(msg);
+          }
+        }
+        continue;
+      }
+
+      if (!adapter.upsertOpeningBalance) continue;
+      try {
+        const synced = await adapter.upsertOpeningBalance(userId, local);
+        await database.openingBalances.put({ ...synced, lastSyncedAt: now });
+        remoteMap.set(synced.id, synced);
+        pushed += 1;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const competingRemote = remote ?? getRemoteActiveOb() ?? local;
+        const remoteSrc = findRemoteSource(local);
+        if (isOpeningBalanceConflictError(msg)) {
+          protectSource(local);
+          await database.transaction(
+            'rw',
+            [database.openingBalances, database.syncConflicts],
+            async () => {
+              await database.openingBalances.put({ ...local, syncStatus: 'conflict' });
+              await database.syncConflicts.put({
+                id: `opening_balance:${local.id}`,
+                entityType: 'opening_balance',
+                entityId: local.id,
+                localRecord: { ...local, syncStatus: 'conflict' },
+                remoteRecord: competingRemote,
+                remoteSourceRecord: remoteSrc ?? null,
+                remoteSourceVersion: remoteSrc?.version ?? null,
+                remoteSourceDeleted: remoteSrc ? remoteSrc.deletedAt !== null : false,
+                detectedAt: now,
+                reason: msg,
+              });
+            },
+          );
+        } else {
+          errors.push(msg);
+        }
+      }
+    }
+  }
+
+  const refreshedLocals = await database.openingBalances.toArray();
+  const refreshedMap = new Map(refreshedLocals.map((r) => [r.id, r]));
+
+  for (const r of remoteMap.values()) {
+    const local = refreshedMap.get(r.id);
+    if (!local) {
+      await database.openingBalances.put({
+        ...r,
+        syncStatus: 'synced',
+        serverVersion: r.version,
+        lastSyncedAt: now,
+      });
+      pulled += 1;
+      continue;
+    }
+    if (local.syncStatus === 'synced') {
+      if (!openingBalancesEqual(local, r) || r.version !== local.version) {
+        await database.openingBalances.put({
+          ...r,
+          syncStatus: 'synced',
+          serverVersion: r.version,
+          lastSyncedAt: now,
+        });
+        pulled += 1;
+      }
+      continue;
+    }
+    const remoteChanged =
+      local.serverVersion === null || r.version !== local.serverVersion;
+    if (
+      local.syncStatus === 'pending' &&
+      remoteChanged &&
+      !openingBalancesEqual(local, r)
+    ) {
+      const remoteSrc = findRemoteSource(local);
+      protectSource(local);
+      await database.transaction(
+        'rw',
+        [database.openingBalances, database.syncConflicts],
+        async () => {
+          await database.openingBalances.put({ ...local, syncStatus: 'conflict' });
+          await database.syncConflicts.put({
+            id: `opening_balance:${local.id}`,
+            entityType: 'opening_balance',
+            entityId: local.id,
+            localRecord: { ...local, syncStatus: 'conflict' },
+            remoteRecord: r,
+            remoteSourceRecord: remoteSrc ?? null,
+            remoteSourceVersion: remoteSrc?.version ?? null,
+            remoteSourceDeleted: remoteSrc ? remoteSrc.deletedAt !== null : false,
+            detectedAt: now,
+            reason: 'Modified both locally and remotely while offline.',
+          });
+        },
+      );
+    }
+  }
+
+  for (const row of refreshedLocals) {
+    if (row.syncStatus !== 'synced') {
+      protectSource(row);
+    }
+  }
+
+  return { pushed, pulled, errors, protectedIncomeIds, protectedExpenseIds };
+}
+
 /**
  * Runs a full transaction-safe bidirectional synchronization pass against a RemoteSyncAdapter.
  * - Pass 0/1: Reconcile operationId retries, push pending trade undos, repayment soft-deletes & account capacity releases.
+ * - Pass 1.5: Push/pull opening balances & atomic income/expense conversions.
  * - Pass 2: Sync parent loans, expenses, and other incomes.
  * - Pass 3: Pre-create any offline traded purchased accounts -> execute/pull account trades -> sync accounts + allocations.
  * - Pass 4: Sync remaining loan repayments.
@@ -2091,6 +2740,9 @@ export async function runSync(
   const now = new Date().toISOString();
   const remote = await adapter.fetchAll(userId);
   const remoteAccounts = [...(remote.accounts ?? [])];
+  const remoteExpenses = [...(remote.expenses ?? [])];
+  const remoteIncomes = [...(remote.otherIncomes ?? [])];
+  const remoteOpeningBalances = [...(remote.openingBalances ?? [])];
   const remoteLoans = remote.loans ?? [];
   const remoteRepayments = remote.loanRepayments ?? [];
   const remoteAllocations = [...(remote.accountFundingAllocations ?? [])];
@@ -2123,6 +2775,17 @@ export async function runSync(
     tradeUndoRes.protectedAccountIds,
   );
 
+  // Pass 1.5: Opening balances & atomic income/expense -> opening balance conversions
+  const obRes = await syncOpeningBalances(
+    userId,
+    adapter,
+    remoteOpeningBalances,
+    remoteIncomes,
+    remoteExpenses,
+    database,
+    now,
+  );
+
   // Pass 2: Parents (loans, expenses, otherIncomes)
   const loanRes = await syncEntityCollection<Loan>(
     'loan',
@@ -2137,21 +2800,23 @@ export async function runSync(
   const expRes = await syncEntityCollection<Expense>(
     'expense',
     database.expenses,
-    remote.expenses ?? [],
+    remoteExpenses,
     (r) => adapter.upsertExpense(userId, r),
     ledgerEqual,
     database,
     now,
+    obRes.protectedExpenseIds,
   );
 
   const incRes = await syncEntityCollection<OtherIncome>(
     'income',
     database.otherIncomes,
-    remote.otherIncomes ?? [],
+    remoteIncomes,
     (r) => adapter.upsertOtherIncome(userId, r),
     ledgerEqual,
     database,
     now,
+    obRes.protectedIncomeIds,
   );
 
   // Pass 3a: Push any offline-created purchased account that already has an active offline trade
@@ -2221,6 +2886,7 @@ export async function runSync(
     ...tradeUndoRes.errors,
     ...preRep.errors,
     ...preAcc.errors,
+    ...obRes.errors,
     ...loanRes.errors,
     ...expRes.errors,
     ...incRes.errors,
@@ -2240,6 +2906,7 @@ export async function runSync(
       tradeUndoRes.pushed +
       preRep.pushed +
       preAcc.pushed +
+      obRes.pushed +
       loanRes.pushed +
       expRes.pushed +
       incRes.pushed +
@@ -2249,6 +2916,7 @@ export async function runSync(
       repRes.pushed,
     pulledCount:
       preAcc.pulled +
+      obRes.pulled +
       loanRes.pulled +
       expRes.pulled +
       incRes.pulled +
@@ -2267,6 +2935,7 @@ export async function resolveSyncConflict(
   conflictId: string,
   resolution: 'keep_local' | 'keep_remote',
   database: EvannFinanceDB = getActiveDatabase(),
+  options?: ResolveSyncConflictOptions,
 ): Promise<void> {
   const conflict = await database.syncConflicts.get(conflictId);
   if (!conflict) {
@@ -2515,6 +3184,326 @@ export async function resolveSyncConflict(
       conflict.localRecord as Loan,
       conflict.remoteRecord as Loan,
     );
+  } else if (conflict.entityType === 'opening_balance') {
+    const localOb = conflict.localRecord as OpeningBalance;
+    const remoteOb = conflict.remoteRecord as OpeningBalance;
+    const localSrcForMeta =
+      localOb.convertedFromId && localOb.convertedFromType
+        ? localOb.convertedFromType === 'income'
+          ? await database.otherIncomes.get(localOb.convertedFromId)
+          : await database.expenses.get(localOb.convertedFromId)
+        : undefined;
+    const meta = getOpeningBalanceConflictMeta(
+      conflict,
+      localSrcForMeta?.amountMinor ?? null,
+    );
+    const {
+      isCompetingRemote,
+      isRemotePlaceholder,
+      hasLocalConversion,
+      hasRemoteConversion,
+    } = meta;
+
+    await database.transaction(
+      'rw',
+      [
+        database.openingBalances,
+        database.otherIncomes,
+        database.expenses,
+        database.syncConflicts,
+      ],
+      async () => {
+        if (resolution === 'keep_remote') {
+          if (meta.requiresConfirmOnKeepRemote && !options?.confirmSemanticChange) {
+            throw new Error(
+              'Keeping the cloud version will cancel this pending conversion and restore the original income/expense record. Confirm explicitly after reviewing cash impact.',
+            );
+          }
+
+          if (remoteOb.id !== localOb.id || isRemotePlaceholder) {
+            if (localOb.serverVersion === null) {
+              await database.openingBalances.delete(localOb.id);
+              if (localOb.convertedFromId && localOb.convertedFromType) {
+                if (localOb.convertedFromType === 'income') {
+                  const src = await database.otherIncomes.get(localOb.convertedFromId);
+                  if (src && src.deletedAt) {
+                    if (conflict.remoteSourceDeleted) {
+                      await database.otherIncomes.put({
+                        ...src,
+                        version: Math.max(
+                          src.version,
+                          conflict.remoteSourceVersion ?? src.version,
+                        ),
+                        serverVersion:
+                          conflict.remoteSourceVersion ?? src.serverVersion,
+                        syncStatus: 'synced',
+                        lastSyncedAt: now,
+                      });
+                    } else {
+                      const remSrc = conflict.remoteSourceRecord as
+                        | OtherIncome
+                        | null
+                        | undefined;
+                      await database.otherIncomes.put({
+                        ...(remSrc ?? src),
+                        deletedAt: null,
+                        updatedAt: remSrc ? remSrc.updatedAt : now,
+                        version: remSrc ? remSrc.version : src.version + 1,
+                        serverVersion:
+                          remSrc?.version ??
+                          conflict.remoteSourceVersion ??
+                          src.serverVersion,
+                        syncStatus:
+                          remSrc || src.serverVersion !== null ? 'synced' : 'pending',
+                        lastSyncedAt:
+                          remSrc || src.serverVersion !== null ? now : src.lastSyncedAt,
+                      });
+                    }
+                  }
+                } else {
+                  const src = await database.expenses.get(localOb.convertedFromId);
+                  if (src && src.deletedAt) {
+                    if (conflict.remoteSourceDeleted) {
+                      await database.expenses.put({
+                        ...src,
+                        version: Math.max(
+                          src.version,
+                          conflict.remoteSourceVersion ?? src.version,
+                        ),
+                        serverVersion:
+                          conflict.remoteSourceVersion ?? src.serverVersion,
+                        syncStatus: 'synced',
+                        lastSyncedAt: now,
+                      });
+                    } else {
+                      const remSrc = conflict.remoteSourceRecord as
+                        | Expense
+                        | null
+                        | undefined;
+                      await database.expenses.put({
+                        ...(remSrc ?? src),
+                        deletedAt: null,
+                        updatedAt: remSrc ? remSrc.updatedAt : now,
+                        version: remSrc ? remSrc.version : src.version + 1,
+                        serverVersion:
+                          remSrc?.version ??
+                          conflict.remoteSourceVersion ??
+                          src.serverVersion,
+                        syncStatus:
+                          remSrc || src.serverVersion !== null ? 'synced' : 'pending',
+                        lastSyncedAt:
+                          remSrc || src.serverVersion !== null ? now : src.lastSyncedAt,
+                      });
+                    }
+                  }
+                }
+              }
+            } else {
+              await database.openingBalances.put({
+                ...localOb,
+                deletedAt: now,
+                syncStatus: 'synced',
+                lastSyncedAt: now,
+              });
+            }
+          }
+          if (!isRemotePlaceholder) {
+            await database.openingBalances.put({
+              ...remoteOb,
+              syncStatus: 'synced',
+              serverVersion: remoteOb.version,
+              lastSyncedAt: now,
+            });
+          }
+        } else {
+          // keep_local
+          if (meta.turnsIntoStandaloneOnKeepLocal && !options?.confirmSemanticChange) {
+            throw new Error(
+              'The original record was deleted on the cloud. Confirm explicitly to save a standalone Opening Balance instead of a conversion.',
+            );
+          }
+
+          if (meta.replacesCompetingConversionOnKeepLocal && !options?.confirmSemanticChange) {
+            throw new Error(
+              'Replacing a competing Opening Balance changes active balance baselines and conversion tracking. Confirm explicitly to proceed.',
+            );
+          }
+
+          if (meta.requiresRemoteSourceActionOnKeepLocal && !options?.competingRemoteSourceAction) {
+            throw new Error(
+              'Choose whether to restore the cloud conversion’s original record or keep it retired before replacing.',
+            );
+          }
+
+          if (meta.remoteSourceEditedAmount && !options?.confirmSemanticChange) {
+            throw new Error(
+              'The original record amount was modified on the cloud. Confirm explicitly before overriding it with this conversion.',
+            );
+          }
+
+          if (isCompetingRemote) {
+            if (hasLocalConversion || hasRemoteConversion) {
+              // Retire or reverse the competing cloud OB first, keeping localOb's true conversion identity intact!
+              const shouldReverseRemote =
+                hasRemoteConversion &&
+                options?.competingRemoteSourceAction === 'restore_source';
+
+              await database.openingBalances.put({
+                ...remoteOb,
+                deletedAt: now,
+                conversionReversedAt: shouldReverseRemote ? now : null,
+                operationId: generateRecordId(),
+                version: remoteOb.version + 1,
+                serverVersion: remoteOb.version,
+                updatedAt: now,
+                syncStatus: 'pending',
+              });
+
+              if (shouldReverseRemote && remoteOb.convertedFromId && remoteOb.convertedFromType) {
+                if (remoteOb.convertedFromType === 'income') {
+                  const rSrc = await database.otherIncomes.get(remoteOb.convertedFromId);
+                  if (rSrc) {
+                    await database.otherIncomes.put({
+                      ...rSrc,
+                      deletedAt: null,
+                      updatedAt: now,
+                      version: rSrc.version + 1,
+                      syncStatus: 'synced',
+                      lastSyncedAt: now,
+                    });
+                  }
+                } else {
+                  const rSrc = await database.expenses.get(remoteOb.convertedFromId);
+                  if (rSrc) {
+                    await database.expenses.put({
+                      ...rSrc,
+                      deletedAt: null,
+                      updatedAt: now,
+                      version: rSrc.version + 1,
+                      syncStatus: 'synced',
+                      lastSyncedAt: now,
+                    });
+                  }
+                }
+              }
+
+              if (hasLocalConversion && conflict.remoteSourceDeleted) {
+                await database.openingBalances.put({
+                  ...localOb,
+                  convertedFromType: null,
+                  convertedFromId: null,
+                  operationId: generateRecordId(),
+                  updatedAt: now,
+                  syncStatus: 'pending',
+                });
+              } else {
+                if (
+                  hasLocalConversion &&
+                  conflict.remoteSourceVersion !== undefined &&
+                  conflict.remoteSourceVersion !== null
+                ) {
+                  if (localOb.convertedFromType === 'income') {
+                    const src = await database.otherIncomes.get(localOb.convertedFromId!);
+                    if (src) {
+                      await database.otherIncomes.put({
+                        ...src,
+                        serverVersion: conflict.remoteSourceVersion,
+                        version: Math.max(src.version, conflict.remoteSourceVersion + 1),
+                        syncStatus: 'pending',
+                      });
+                    }
+                  } else {
+                    const src = await database.expenses.get(localOb.convertedFromId!);
+                    if (src) {
+                      await database.expenses.put({
+                        ...src,
+                        serverVersion: conflict.remoteSourceVersion,
+                        version: Math.max(src.version, conflict.remoteSourceVersion + 1),
+                        syncStatus: 'pending',
+                      });
+                    }
+                  }
+                }
+                await database.openingBalances.put({
+                  ...localOb,
+                  operationId: generateRecordId(),
+                  updatedAt: now,
+                  syncStatus: 'pending',
+                });
+              }
+            } else {
+              // Both localOb and remoteOb are standalone (non-converted) OBs
+              if (localOb.serverVersion === null) {
+                await database.openingBalances.delete(localOb.id);
+              }
+              await database.openingBalances.put({
+                ...remoteOb,
+                amountMinor: localOb.amountMinor,
+                effectiveAt: localOb.effectiveAt,
+                remark: localOb.remark,
+                operationId: generateRecordId(),
+                version: remoteOb.version + 1,
+                serverVersion: remoteOb.version,
+                updatedAt: now,
+                syncStatus: 'pending',
+              });
+            }
+          } else if (
+            localOb.serverVersion === null &&
+            localOb.convertedFromId &&
+            localOb.convertedFromType
+          ) {
+            if (conflict.remoteSourceDeleted) {
+              await database.openingBalances.put({
+                ...localOb,
+                convertedFromType: null,
+                convertedFromId: null,
+                operationId: generateRecordId(),
+                updatedAt: now,
+                syncStatus: 'pending',
+              });
+            } else if (
+              conflict.remoteSourceVersion !== undefined &&
+              conflict.remoteSourceVersion !== null
+            ) {
+              if (localOb.convertedFromType === 'income') {
+                const src = await database.otherIncomes.get(localOb.convertedFromId);
+                if (src) {
+                  await database.otherIncomes.put({
+                    ...src,
+                    serverVersion: conflict.remoteSourceVersion,
+                    version: Math.max(src.version, conflict.remoteSourceVersion + 1),
+                    syncStatus: 'pending',
+                  });
+                }
+              } else {
+                const src = await database.expenses.get(localOb.convertedFromId);
+                if (src) {
+                  await database.expenses.put({
+                    ...src,
+                    serverVersion: conflict.remoteSourceVersion,
+                    version: Math.max(src.version, conflict.remoteSourceVersion + 1),
+                    syncStatus: 'pending',
+                  });
+                }
+              }
+              await database.openingBalances.put({
+                ...localOb,
+                operationId: generateRecordId(),
+                updatedAt: now,
+                syncStatus: 'pending',
+              });
+            } else {
+              await applyToTable(database.openingBalances, localOb, remoteOb);
+            }
+          } else {
+            await applyToTable(database.openingBalances, localOb, remoteOb);
+          }
+        }
+        await database.syncConflicts.delete(conflictId);
+      },
+    );
+    return;
   } else if (conflict.entityType === 'loan_repayment') {
     await applyToTable(
       database.loanRepayments,

@@ -17,25 +17,34 @@ import {
   setActiveDatabaseUser,
   setSetting,
 } from '../db/database';
-import { buildLoanSummaries } from '../lib/calculations';
+import {
+  buildLoanSummaries,
+  calculateCashBalancePosition,
+} from '../lib/calculations';
 import { getCurrentLocalYearMonth } from '../lib/dates';
 import { getSupabaseClient, isSupabaseConfigured } from '../lib/supabase';
 import { createSupabaseSyncAdapter, runSync, type SyncRunResult } from '../lib/sync';
 import type {
   AccountFundingAllocation,
   AccountTrade,
+  CashBalancePosition,
   CodmAccount,
   Expense,
   Loan,
   LoanRepayment,
   LoanSummary,
   NavTab,
+  OpeningBalance,
   OtherIncome,
   SyncConflict,
   ThemeMode,
 } from '../types/finance';
 
 export type AccountsFilter = 'all' | 'unsold' | 'sold' | 'resold' | 'trade_in' | 'traded';
+
+export type OpeningBalanceConversionTarget =
+  | { sourceType: 'income'; record: OtherIncome }
+  | { sourceType: 'expense'; record: Expense };
 
 export type ModalState =
   | null
@@ -45,6 +54,11 @@ export type ModalState =
   | { type: 'repay_loan'; loanId?: string }
   | { type: 'add_expense' }
   | { type: 'add_income' }
+  | {
+      type: 'opening_balance';
+      initialConversionSource?: OpeningBalanceConversionTarget;
+      openRemovalChoice?: boolean;
+    }
   | { type: 'sell_account'; account: CodmAccount }
   | { type: 'trade_account'; account: CodmAccount }
   | { type: 'trade_history'; chainId: string; accountId?: string }
@@ -61,6 +75,9 @@ interface FinanceContextValue {
   accountTrades: AccountTrade[];
   expenses: Expense[];
   otherIncomes: OtherIncome[];
+  openingBalances: OpeningBalance[];
+  activeOpeningBalance: OpeningBalance | null;
+  cashPosition: CashBalancePosition;
   loans: Loan[];
   loanRepayments: LoanRepayment[];
   accountFundingAllocations: AccountFundingAllocation[];
@@ -161,6 +178,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     [activeDb],
     [],
   );
+  const rawOpeningBalances = useLiveQuery(
+    () => activeDb.openingBalances.toArray(),
+    [activeDb],
+    [],
+  );
   const syncConflicts = useLiveQuery(
     () => activeDb.syncConflicts.toArray(),
     [activeDb],
@@ -226,6 +248,37 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     [rawAllocations],
   );
 
+  const openingBalances = useMemo(
+    () =>
+      rawOpeningBalances
+        .filter((o) => !o.deletedAt)
+        .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()),
+    [rawOpeningBalances],
+  );
+
+  const activeOpeningBalance = openingBalances[0] ?? null;
+
+  const cashPosition = useMemo(
+    () =>
+      calculateCashBalancePosition(accounts, expenses, otherIncomes, {
+        loans,
+        repayments: loanRepayments,
+        allocations: accountFundingAllocations,
+        trades: accountTrades,
+        openingBalances,
+      }),
+    [
+      accounts,
+      expenses,
+      otherIncomes,
+      loans,
+      loanRepayments,
+      accountFundingAllocations,
+      accountTrades,
+      openingBalances,
+    ],
+  );
+
   const loanSummaries = useMemo(
     () => buildLoanSummaries(loans, loanRepayments, accountFundingAllocations, accounts),
     [loans, loanRepayments, accountFundingAllocations, accounts],
@@ -236,6 +289,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       ...rawAccounts,
       ...rawExpenses,
       ...rawIncomes,
+      ...rawOpeningBalances,
       ...rawLoans,
       ...rawLoanRepayments,
       ...rawAllocations,
@@ -254,6 +308,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     rawAccounts,
     rawExpenses,
     rawIncomes,
+    rawOpeningBalances,
     rawLoans,
     rawLoanRepayments,
     rawAllocations,
@@ -425,19 +480,21 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     let hasUnsyncedData = pendingSyncCount > 0 || syncConflicts.length > 0;
     if (prevUserId && !hasUnsyncedData) {
       const userDb = getDatabaseForUser(prevUserId);
-      const [accs, exps, incs, lns, reps, allocs, trds, conflictsCount] = await Promise.all([
-        userDb.accounts.toArray(),
-        userDb.expenses.toArray(),
-        userDb.otherIncomes.toArray(),
-        userDb.loans.toArray(),
-        userDb.loanRepayments.toArray(),
-        userDb.accountFundingAllocations.toArray(),
-        userDb.accountTrades.toArray(),
-        userDb.syncConflicts.count(),
-      ]);
+      const [accs, exps, incs, obs, lns, reps, allocs, trds, conflictsCount] =
+        await Promise.all([
+          userDb.accounts.toArray(),
+          userDb.expenses.toArray(),
+          userDb.otherIncomes.toArray(),
+          userDb.openingBalances.toArray(),
+          userDb.loans.toArray(),
+          userDb.loanRepayments.toArray(),
+          userDb.accountFundingAllocations.toArray(),
+          userDb.accountTrades.toArray(),
+          userDb.syncConflicts.count(),
+        ]);
       hasUnsyncedData =
         conflictsCount > 0 ||
-        [...accs, ...exps, ...incs, ...lns, ...reps, ...allocs, ...trds].some(
+        [...accs, ...exps, ...incs, ...obs, ...lns, ...reps, ...allocs, ...trds].some(
           (r) => r.syncStatus !== 'synced',
         );
     }
@@ -457,6 +514,9 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     accountTrades,
     expenses,
     otherIncomes,
+    openingBalances,
+    activeOpeningBalance,
+    cashPosition,
     loans,
     loanRepayments,
     accountFundingAllocations,

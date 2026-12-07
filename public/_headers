@@ -1,0 +1,20 @@
+# Security & origin headers for all responses
+/*
+  X-Frame-Options: DENY
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+
+# Bypass edge/browser HTTP cache for HTML entry and PWA registration files so updates arrive promptly
+/index.html
+  Cache-Control: public, max-age=0, must-revalidate
+
+/sw.js
+  Cache-Control: public, max-age=0, must-revalidate
+
+/manifest.webmanifest
+  Content-Type: application/manifest+json
+  Cache-Control: public, max-age=0, must-revalidate
+
+# Content-hashed Vite bundles can be cached immutably
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable

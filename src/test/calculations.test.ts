@@ -3,8 +3,10 @@ import {
   buildLoanSummaries,
   buildTradeChainSummary,
   buildUnifiedTransactions,
+  calculateCashBalancePosition,
   calculateMonthlyComparison,
   calculateMonthlySummary,
+  calculatePreEffectiveCashSummary,
   calculateYearlySummary,
   canTradeAccount,
   computeTradeFinancials,
@@ -20,6 +22,7 @@ import type {
   Expense,
   Loan,
   LoanRepayment,
+  OpeningBalance,
   OtherIncome,
 } from '../types/finance';
 
@@ -976,5 +979,422 @@ describe('financial calculation engine', () => {
     const loanSummary = buildLoanSummaries([loan], [], [allocDeleted], [accARestored, accBDeleted])[0];
     expect(loanSummary.allocatedMinor).toBe(0);
     expect(loanSummary.availableMinor).toBe(5_000_000);
+  });
+
+  it('verifies all v1.0.5 Examples A-H (immediate deduction, loans, resale, trade-in, negative cash, financial position)', () => {
+    const ob = (minor: number, day = 1): OpeningBalance => ({
+      id: 'ob-1',
+      amountMinor: minor,
+      effectiveAt: makeLocalIso(2026, 12, day),
+      remark: 'Opening cash',
+      operationId: 'op-1',
+      convertedFromType: null,
+      convertedFromId: null,
+      createdAt: makeLocalIso(2026, 12, day),
+      updatedAt: makeLocalIso(2026, 12, day),
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
+      serverVersion: null,
+    });
+
+    // Example A: Opening 60,000 - Purchase 40,000 => Available Cash 20,000
+    const accA = makeAccount({
+      id: 'acc-a',
+      purchaseAmountMinor: 4_000_000,
+      purchasedAt: makeLocalIso(2026, 12, 2),
+      status: 'unsold',
+    });
+    const posA = calculateCashBalancePosition([accA], [], [], {
+      openingBalances: [ob(6_000_000)],
+    });
+    expect(posA.availableCashMinor).toBe(2_000_000);
+    expect(posA.unsoldInventoryValueMinor).toBe(4_000_000);
+    expect(posA.netFinancialPositionMinor).toBe(6_000_000);
+
+    // Example B: 20,000 - Fuel Expense 5,000 => 15,000
+    const fuel: Expense = {
+      id: 'exp-1',
+      remark: 'Fuel',
+      amountMinor: 500_000,
+      occurredAt: makeLocalIso(2026, 12, 3),
+      createdAt: makeLocalIso(2026, 12, 3),
+      updatedAt: makeLocalIso(2026, 12, 3),
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
+      serverVersion: null,
+    };
+    const posB = calculateCashBalancePosition([accA], [fuel], [], {
+      openingBalances: [ob(6_000_000)],
+    });
+    expect(posB.availableCashMinor).toBe(1_500_000);
+    expect(posB.netFinancialPositionMinor).toBe(5_500_000);
+
+    // Example C: Sell accA for 55,000 => Cash 70,000, Profit 15,000 (not double-counted)
+    const accASold = makeAccount({
+      ...accA,
+      status: 'sold',
+      sellingAmountMinor: 5_500_000,
+      soldAt: makeLocalIso(2026, 12, 4),
+    });
+    const posC = calculateCashBalancePosition([accASold], [fuel], [], {
+      openingBalances: [ob(6_000_000)],
+    });
+    expect(posC.availableCashMinor).toBe(7_000_000);
+    expect(posC.unsoldInventoryValueMinor).toBe(0);
+    expect(posC.netFinancialPositionMinor).toBe(7_000_000);
+    const sumC = calculateMonthlySummary([accASold], [fuel], [], 2026, 12, {
+      openingBalances: [ob(6_000_000)],
+    });
+    expect(sumC.codmProfitMinor).toBe(1_500_000);
+    expect(sumC.openingCashBalanceMinor).toBe(6_000_000);
+    expect(sumC.closingCashBalanceMinor).toBe(7_000_000);
+
+    // Example D & E: Opening 60,000 + Loan 50,000 - Purchase 80,000 => Cash 30,000, Debt 50,000;
+    // then Loan Repay 10,000 => Cash 20,000, Debt 40,000, Net Position stays 60,000
+    const loan: Loan = {
+      id: 'loan-1',
+      lenderName: 'Kamal',
+      principalAmountMinor: 5_000_000,
+      remark: '',
+      borrowedAt: makeLocalIso(2026, 12, 2),
+      dueDate: null,
+      createdAt: makeLocalIso(2026, 12, 2),
+      updatedAt: makeLocalIso(2026, 12, 2),
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
+      serverVersion: null,
+    };
+    const bigAcc = makeAccount({
+      id: 'acc-big',
+      fundingSource: 'mixed',
+      purchaseAmountMinor: 8_000_000,
+      purchasedAt: makeLocalIso(2026, 12, 3),
+    });
+    const posD = calculateCashBalancePosition([bigAcc], [], [], {
+      openingBalances: [ob(6_000_000)],
+      loans: [loan],
+    });
+    expect(posD.availableCashMinor).toBe(3_000_000);
+    expect(posD.outstandingLoanDebtMinor).toBe(5_000_000);
+    expect(posD.netFinancialPositionMinor).toBe(6_000_000);
+
+    const repay: LoanRepayment = {
+      id: 'rep-1',
+      loanId: loan.id,
+      amountMinor: 1_000_000,
+      unusedBorrowedMinor: 0,
+      otherFundsMinor: 1_000_000,
+      remark: '',
+      repaidAt: makeLocalIso(2026, 12, 5),
+      createdAt: makeLocalIso(2026, 12, 5),
+      updatedAt: makeLocalIso(2026, 12, 5),
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
+      serverVersion: null,
+    };
+    const posE = calculateCashBalancePosition([bigAcc], [], [], {
+      openingBalances: [ob(6_000_000)],
+      loans: [loan],
+      repayments: [repay],
+    });
+    expect(posE.availableCashMinor).toBe(2_000_000);
+    expect(posE.outstandingLoanDebtMinor).toBe(4_000_000);
+    expect(posE.netFinancialPositionMinor).toBe(6_000_000);
+
+    // Example F: Supplier Reselling (Opening 60,000 + Buyer 50,000 - Supplier 40,000 => 70,000)
+    const resold = makeAccount({
+      id: 'acc-resold',
+      tradeType: 'resold',
+      purchaseAmountMinor: 4_000_000,
+      purchasedAt: makeLocalIso(2026, 12, 6),
+      status: 'sold',
+      sellingAmountMinor: 5_000_000,
+      soldAt: makeLocalIso(2026, 12, 6),
+    });
+    const posF = calculateCashBalancePosition([resold], [], [], {
+      openingBalances: [ob(6_000_000)],
+    });
+    expect(posF.availableCashMinor).toBe(7_000_000);
+
+    // Example G: Account Trade-In (Opening 60,000 - A 40,000 + Trade B +10,000 cash => 30,000;
+    // Sell B 45,000 => Final Cash 75,000, Total Profit 15,000)
+    const tradedOut = makeAccount({
+      id: 'acc-t-out',
+      purchaseAmountMinor: 4_000_000,
+      purchasedAt: makeLocalIso(2026, 12, 2),
+      status: 'traded',
+      tradedAt: makeLocalIso(2026, 12, 4),
+      tradeChainId: 'chain-g',
+    });
+    const tradeInB = makeAccount({
+      id: 'acc-t-in',
+      tradeType: 'trade_in',
+      purchaseAmountMinor: 3_000_000,
+      purchasedAt: makeLocalIso(2026, 12, 4),
+      status: 'unsold',
+      tradeChainId: 'chain-g',
+      sourceTradeId: 'tr-g',
+    });
+    const tradeG: AccountTrade = {
+      id: 'tr-g',
+      chainId: 'chain-g',
+      operationId: 'op-g',
+      outgoingAccountId: tradedOut.id,
+      incomingAccountId: tradeInB.id,
+      tradeMode: 'receive_cash',
+      outgoingCarryingCostMinor: 4_000_000,
+      cashReceivedMinor: 1_000_000,
+      cashPaidMinor: 0,
+      incomingCarryingCostMinor: 3_000_000,
+      realizedProfitMinor: 0,
+      extraFundingSource: 'personal',
+      estimatedIncomingValueMinor: null,
+      notes: '',
+      tradedAt: makeLocalIso(2026, 12, 4),
+      createdAt: makeLocalIso(2026, 12, 4),
+      updatedAt: makeLocalIso(2026, 12, 4),
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
+      serverVersion: null,
+    };
+    const posGBeforeSale = calculateCashBalancePosition([tradedOut, tradeInB], [], [], {
+      openingBalances: [ob(6_000_000)],
+      trades: [tradeG],
+    });
+    expect(posGBeforeSale.availableCashMinor).toBe(3_000_000);
+    expect(posGBeforeSale.unsoldInventoryValueMinor).toBe(3_000_000);
+
+    const soldB: CodmAccount = {
+      ...tradeInB,
+      status: 'sold',
+      sellingAmountMinor: 4_500_000,
+      soldAt: makeLocalIso(2026, 12, 8),
+    };
+    const asOfDec10Ms = new Date(2026, 11, 10, 12, 0, 0, 0).getTime();
+    const posGAfterSale = calculateCashBalancePosition(
+      [tradedOut, soldB],
+      [],
+      [],
+      {
+        openingBalances: [ob(6_000_000)],
+        trades: [tradeG],
+      },
+      asOfDec10Ms,
+    );
+    expect(posGAfterSale.availableCashMinor).toBe(7_500_000);
+    const sumG = calculateMonthlySummary([tradedOut, soldB], [], [], 2026, 12, {
+      openingBalances: [ob(6_000_000)],
+      trades: [tradeG],
+    });
+    expect(sumG.codmProfitMinor).toBe(1_500_000);
+
+    // Example H: Negative Balance (Opening 10,000 - Purchase 15,000 => -5,000, unclamped)
+    const accH = makeAccount({
+      id: 'acc-h',
+      purchaseAmountMinor: 1_500_000,
+      purchasedAt: makeLocalIso(2026, 12, 3),
+    });
+    const posH = calculateCashBalancePosition([accH], [], [], {
+      openingBalances: [ob(1_000_000)],
+    });
+    expect(posH.availableCashMinor).toBe(-500_000);
+  });
+
+  it('computes dynamic monthly/yearly carry forward, empty months, backdated edits, and prevents double-counting converted records', () => {
+    // Example I: Nov closing 60,000 -> Dec Purchase 40,000 + Expense 5,000 => Dec closing 15,000 -> Jan opening 15,000
+    const novOb: OpeningBalance = {
+      id: 'ob-nov',
+      amountMinor: 6_000_000,
+      effectiveAt: makeLocalIso(2026, 11, 20),
+      remark: 'Converted from Nov income',
+      operationId: 'op-nov',
+      convertedFromType: 'income',
+      convertedFromId: 'inc-nov',
+      createdAt: makeLocalIso(2026, 11, 20),
+      updatedAt: makeLocalIso(2026, 11, 20),
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
+      serverVersion: null,
+    };
+    // Even if original inc-nov somehow remained non-deleted defensively, engine MUST NOT double-count it
+    const staleDupIncome: OtherIncome = {
+      id: 'inc-nov',
+      remark: 'Prev cash',
+      amountMinor: 6_000_000,
+      occurredAt: makeLocalIso(2026, 11, 20),
+      createdAt: makeLocalIso(2026, 11, 20),
+      updatedAt: makeLocalIso(2026, 11, 20),
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
+      serverVersion: null,
+    };
+
+    const decPurchase = makeAccount({
+      id: 'dec-acc',
+      purchaseAmountMinor: 4_000_000,
+      purchasedAt: makeLocalIso(2026, 12, 5),
+    });
+    const decExpense: Expense = {
+      id: 'dec-exp',
+      remark: 'Food',
+      amountMinor: 500_000,
+      occurredAt: makeLocalIso(2026, 12, 6),
+      createdAt: makeLocalIso(2026, 12, 6),
+      updatedAt: makeLocalIso(2026, 12, 6),
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
+      serverVersion: null,
+    };
+
+    const ctx = { openingBalances: [novOb] };
+    const nov = calculateMonthlySummary([decPurchase], [decExpense], [staleDupIncome], 2026, 11, ctx);
+    expect(nov.otherIncomeMinor).toBe(0);
+    expect(nov.netEarningsMinor).toBe(0);
+    expect(nov.openingCashBalanceMinor).toBe(6_000_000);
+    expect(nov.closingCashBalanceMinor).toBe(6_000_000);
+
+    const dec = calculateMonthlySummary([decPurchase], [decExpense], [staleDupIncome], 2026, 12, ctx);
+    expect(dec.openingCashBalanceMinor).toBe(6_000_000);
+    expect(dec.totalCashSpentMinor).toBe(4_500_000);
+    expect(dec.cashFlowMinor).toBe(-4_500_000);
+    expect(dec.closingCashBalanceMinor).toBe(1_500_000);
+
+    // Year rollover to Jan 2027, Feb 2027 (empty month), and Annual 2027
+    const jan2027 = calculateMonthlySummary([decPurchase], [decExpense], [staleDupIncome], 2027, 1, ctx);
+    const feb2027 = calculateMonthlySummary([decPurchase], [decExpense], [staleDupIncome], 2027, 2, ctx);
+    const annual2027 = calculateYearlySummary([decPurchase], [decExpense], [staleDupIncome], 2027, ctx);
+    expect(jan2027.openingCashBalanceMinor).toBe(1_500_000);
+    expect(jan2027.closingCashBalanceMinor).toBe(1_500_000);
+    expect(feb2027.openingCashBalanceMinor).toBe(1_500_000);
+    expect(annual2027.openingCashBalanceMinor).toBe(1_500_000);
+
+    // Backdated Nov expense immediately recalculates Dec & Jan carry-forward + negative carry-forward check
+    const backdatedNovExp: Expense = {
+      ...decExpense,
+      id: 'nov-big-exp',
+      amountMinor: 7_000_000,
+      occurredAt: makeLocalIso(2026, 11, 25),
+    };
+    const decAfterBackdate = calculateMonthlySummary(
+      [decPurchase],
+      [decExpense, backdatedNovExp],
+      [],
+      2026,
+      12,
+      ctx,
+    );
+    const janAfterBackdate = calculateMonthlySummary(
+      [decPurchase],
+      [decExpense, backdatedNovExp],
+      [],
+      2027,
+      1,
+      ctx,
+    );
+    expect(decAfterBackdate.openingCashBalanceMinor).toBe(-1_000_000);
+    expect(decAfterBackdate.closingCashBalanceMinor).toBe(-5_500_000);
+    expect(janAfterBackdate.openingCashBalanceMinor).toBe(-5_500_000);
+
+    const txLedger = buildUnifiedTransactions([decPurchase], [decExpense], [staleDupIncome], ctx);
+    expect(txLedger.some((t) => t.kind === 'opening_balance')).toBe(true);
+    expect(txLedger.some((t) => t.id === 'income:inc-nov')).toBe(false);
+  });
+
+  it('excludes future-dated entries from Available Cash Right Now until effective date and detects prior entries before opening balance date', () => {
+    const asOfDec7Ms = new Date(2026, 11, 7, 12, 0, 0, 0).getTime();
+    const currentExp: Expense = {
+      id: 'exp-now',
+      remark: 'Today coffee',
+      amountMinor: 100_000,
+      occurredAt: makeLocalIso(2026, 12, 5),
+      createdAt: makeLocalIso(2026, 12, 5),
+      updatedAt: makeLocalIso(2026, 12, 5),
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
+      serverVersion: null,
+    };
+    const futureIncome: OtherIncome = {
+      id: 'inc-future',
+      remark: 'Next week payout',
+      amountMinor: 5_000_000,
+      occurredAt: makeLocalIso(2026, 12, 20),
+      createdAt: makeLocalIso(2026, 12, 7),
+      updatedAt: makeLocalIso(2026, 12, 7),
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
+      serverVersion: null,
+    };
+    const ob: OpeningBalance = {
+      id: 'ob-dec',
+      amountMinor: 2_000_000,
+      effectiveAt: makeLocalIso(2026, 12, 6),
+      remark: 'Dec 6 baseline',
+      operationId: 'op-dec',
+      convertedFromType: null,
+      convertedFromId: null,
+      conversionReversedAt: null,
+      createdAt: makeLocalIso(2026, 12, 6),
+      updatedAt: makeLocalIso(2026, 12, 6),
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
+      serverVersion: null,
+    };
+
+    const posBeforeFuture = calculateCashBalancePosition(
+      [],
+      [currentExp],
+      [futureIncome],
+      { openingBalances: [ob] },
+      asOfDec7Ms,
+    );
+    // Available cash on Dec 7 ignores future Dec 20 income (2,000,000 - 100,000 = 1,900,000)
+    expect(posBeforeFuture.availableCashMinor).toBe(1_900_000);
+    expect(posBeforeFuture.futureScheduledCount).toBe(1);
+    expect(posBeforeFuture.futureScheduledNetMinor).toBe(5_000_000);
+
+    // Once Dec 21 arrives, Dec 20 income is automatically included
+    const asOfDec21Ms = new Date(2026, 11, 21, 12, 0, 0, 0).getTime();
+    const posAfterFuture = calculateCashBalancePosition(
+      [],
+      [currentExp],
+      [futureIncome],
+      { openingBalances: [ob] },
+      asOfDec21Ms,
+    );
+    expect(posAfterFuture.availableCashMinor).toBe(6_900_000);
+    expect(posAfterFuture.futureScheduledCount).toBe(0);
+
+    // Pre-effective summary warns if transactions exist before Dec 6 opening date
+    const preCheck = calculatePreEffectiveCashSummary(
+      [],
+      [currentExp],
+      [futureIncome],
+      { openingBalances: [ob] },
+      ob.effectiveAt,
+    );
+    expect(preCheck.priorRecordCount).toBe(1);
+    expect(preCheck.priorNetCashMinor).toBe(-100_000);
   });
 });

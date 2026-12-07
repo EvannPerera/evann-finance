@@ -2,7 +2,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import App from '../App';
-import { db } from '../db/database';
+import {
+  convertRecordToOpeningBalance,
+  createExpense,
+  db,
+} from '../db/database';
 import * as supabaseMod from '../lib/supabase';
 
 describe('Évann Finance UI integration', () => {
@@ -10,9 +14,11 @@ describe('Évann Finance UI integration', () => {
     await db.accounts.clear();
     await db.expenses.clear();
     await db.otherIncomes.clear();
+    await db.openingBalances.clear();
     await db.loans.clear();
     await db.loanRepayments.clear();
     await db.accountFundingAllocations.clear();
+    await db.accountTrades.clear();
     await db.syncConflicts.clear();
     await db.settings.clear();
     window.localStorage.clear();
@@ -318,5 +324,174 @@ describe('Évann Finance UI integration', () => {
     await user.click(screen.getByRole('button', { name: 'Reports' }));
     expect(await screen.findByText(/Account Trades \(1\)/i)).toBeInTheDocument();
     expect(screen.getAllByText('+LKR 30,000').length).toBeGreaterThanOrEqual(1);
+  }, 15000);
+
+  it('deducts purchases and expenses immediately from Available Cash, supports negative balances, and converts Other Income safely to Opening Balance', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    // Primary acceptance scenario: Set Opening Balance = Rs. 60,000
+    await user.click(await screen.findByRole('button', { name: /Set Opening Balance/i }));
+    await user.type(screen.getByLabelText('Opening Cash Amount (LKR)'), '60000');
+    await user.type(screen.getByLabelText('Remark (Optional)'), 'Carried from Nov');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('available-cash-value')).toHaveTextContent('LKR 60,000');
+    });
+
+    // Purchase CODM account Rs. 40,000 -> Available Cash immediately shows LKR 20,000
+    await user.click(screen.getByRole('button', { name: /Buy Account/i }));
+    await user.type(screen.getByLabelText('Remark'), 'Immediate Deduction AK');
+    await user.type(screen.getByLabelText('Purchase Amount (LKR)'), '40000');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('available-cash-value')).toHaveTextContent('LKR 20,000');
+    });
+
+    // Personal Expense Rs. 25,000 -> Available Cash shows -LKR 5,000 without blocking
+    await user.click(screen.getByRole('button', { name: /Add Expense/i }));
+    await user.type(screen.getByLabelText('Remark'), 'Emergency expense');
+    await user.type(screen.getByLabelText('Amount (LKR)'), '25000');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('available-cash-value')).toHaveTextContent('-LKR 5,000');
+    });
+
+    // Delete existing opening balance, record an Other Income, and convert it cleanly via UI confirmation preview
+    await user.click(screen.getByRole('button', { name: /Edit Opening/i }));
+    await user.click(screen.getByRole('button', { name: 'Delete opening balance' }));
+    const deleteButtons = screen.getAllByRole('button', { name: 'Delete' });
+    await user.click(deleteButtons[deleteButtons.length - 1]);
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Set Opening Balance/i })).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole('button', { name: /Add Income/i }));
+    await user.type(screen.getByLabelText('Remark'), 'Nov leftover mislogged');
+    await user.type(screen.getByLabelText('Amount (LKR)'), '60000');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    // Edit in Transactions and convert with confirmation preview
+    await user.click(screen.getByRole('button', { name: 'Transactions' }));
+    await user.click(await screen.findByRole('button', { name: 'Edit Nov leftover mislogged' }));
+    await user.click(await screen.findByRole('button', { name: 'Convert to Opening Balance' }));
+    expect(await screen.findByText(/Removes LKR 60,000 from earned Other Income/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Confirm Conversion' }));
+
+    // Transactions shows converted opening balance and Home immediately displays -LKR 5,000 (60k - 40k - 25k)
+    expect(await screen.findByText(/Opening Balance \(Converted from Income\)/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Home' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('available-cash-value')).toHaveTextContent('-LKR 5,000');
+    });
+
+    // Reverse conversion explicitly via Edit Opening modal -> original Income is restored cleanly
+    await user.click(screen.getByRole('button', { name: /Edit Opening/i }));
+    await user.click(screen.getByRole('button', { name: 'Delete opening balance' }));
+    await user.click(await screen.findByRole('button', { name: /Reverse Conversion/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Set Opening Balance/i })).toBeInTheDocument();
+      expect(screen.getByTestId('available-cash-value')).toHaveTextContent('-LKR 5,000');
+    });
+
+    // Scenario B: Expense of Rs. 60,000 converted to +Rs. 60,000 Opening Balance
+    await user.click(screen.getByRole('button', { name: /Add Expense/i }));
+    await user.type(screen.getByLabelText('Remark'), 'Mislogged starting Rs 60k');
+    await user.type(screen.getByLabelText('Amount (LKR)'), '60000');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('available-cash-value')).toHaveTextContent('-LKR 65,000');
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Transactions' }));
+    await user.click(await screen.findByRole('button', { name: 'Edit Mislogged starting Rs 60k' }));
+    await user.click(await screen.findByRole('button', { name: 'Convert to Opening Balance' }));
+    expect(await screen.findByText(/Removes LKR 60,000 from Personal Expenses/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Confirm Conversion' }));
+    expect(await screen.findByText(/Opening Balance \(Converted from Expense\)/i)).toBeInTheDocument();
+
+    // Resulting cash restores +60k back + replaces old -60k expense with +60k opening = +55,000 net balance!
+    await user.click(screen.getByRole('button', { name: 'Home' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('available-cash-value')).toHaveTextContent('LKR 55,000');
+    });
+  }, 20000);
+
+  it('requires explicit confirmation and shows Available Cash impact when resolving competing opening-balance conversion conflicts in Settings', async () => {
+    const user = userEvent.setup();
+    const expLocal = await createExpense(
+      { remark: 'Local mislogged fund', amountMinor: 2_000_000, occurredAt: '2026-11-28T10:00:00Z' },
+      db,
+    );
+    const localOb = await convertRecordToOpeningBalance(
+      {
+        sourceType: 'expense',
+        sourceId: expLocal.id,
+        amountMinor: 2_000_000,
+        effectiveAt: '2026-11-28T10:00:00Z',
+        remark: 'Local Expense Conversion',
+      },
+      db,
+    );
+
+    const competingRemoteOb = {
+      id: 'remote-ob-conflict-1',
+      amountMinor: 5_000_000,
+      effectiveAt: '2026-11-25T10:00:00Z',
+      remark: 'Remote Income Conversion',
+      operationId: 'remote-op-1',
+      convertedFromType: 'income' as const,
+      convertedFromId: 'remote-inc-1',
+      conversionReversedAt: null,
+      createdAt: '2026-11-25T10:00:00Z',
+      updatedAt: '2026-11-25T10:00:00Z',
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'synced' as const,
+      lastSyncedAt: '2026-11-25T10:00:00Z',
+      serverVersion: 1,
+    };
+
+    await db.openingBalances.put({ ...localOb, syncStatus: 'conflict' });
+    await db.syncConflicts.put({
+      id: `opening_balance:${localOb.id}`,
+      entityType: 'opening_balance',
+      entityId: localOb.id,
+      localRecord: { ...localOb, syncStatus: 'conflict' },
+      remoteRecord: competingRemoteOb,
+      remoteSourceDeleted: false,
+      detectedAt: '2026-11-29T10:00:00Z',
+      reason: 'Opening balance conflict: an active opening balance already exists.',
+    });
+
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: /1 Conflict/i }));
+
+    expect(await screen.findByText(/Sync Conflicts \(1\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Mine: Converted Expense/i)).toBeInTheDocument();
+    expect(screen.getByText(/Cloud: Converted Income/i)).toBeInTheDocument();
+
+    // Clicking Keep Mine shows explicit confirmation panel & cash impact preview instead of silently overwriting
+    await user.click(screen.getByRole('button', { name: 'Keep Mine' }));
+    expect(await screen.findByText(/Confirm Financial Impact \(Keep Mine\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Available Cash Effect/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Restore Cloud Source' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Keep Cloud Retired' })).toBeInTheDocument();
+
+    // Cancel and instead inspect Keep Cloud -> shows cash effect of restoring Local Expense (-20,000) & taking Cloud (+50,000) = +30,000
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    await user.click(screen.getByRole('button', { name: 'Keep Cloud' }));
+    expect(await screen.findByText(/Confirm Financial Impact \(Keep Cloud\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/LKR 20,000 → LKR 30,000/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Confirm & Apply' }));
+    await waitFor(async () => {
+      expect(await db.syncConflicts.count()).toBe(0);
+      expect((await db.expenses.get(expLocal.id))?.deletedAt).toBeNull();
+    });
   }, 15000);
 });

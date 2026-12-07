@@ -8,6 +8,7 @@ import type {
   FundingSource,
   Loan,
   LoanRepayment,
+  OpeningBalance,
   OtherIncome,
   SyncConflict,
   TradeCashMode,
@@ -22,6 +23,7 @@ export class EvannFinanceDB extends Dexie {
   loanRepayments!: Table<LoanRepayment, string>;
   accountFundingAllocations!: Table<AccountFundingAllocation, string>;
   accountTrades!: Table<AccountTrade, string>;
+  openingBalances!: Table<OpeningBalance, string>;
   syncConflicts!: Table<SyncConflict, string>;
   settings!: Table<AppSetting, string>;
 
@@ -152,6 +154,23 @@ export class EvannFinanceDB extends Dexie {
             }
           });
       });
+
+    this.version(6).stores({
+      accounts:
+        'id, tradeType, fundingSource, status, tradeChainId, sourceTradeId, purchasedAt, soldAt, tradedAt, updatedAt, deletedAt, syncStatus',
+      expenses: 'id, occurredAt, updatedAt, deletedAt, syncStatus',
+      otherIncomes: 'id, occurredAt, updatedAt, deletedAt, syncStatus',
+      loans: 'id, borrowedAt, dueDate, updatedAt, deletedAt, syncStatus',
+      loanRepayments: 'id, loanId, repaidAt, updatedAt, deletedAt, syncStatus',
+      accountFundingAllocations:
+        'id, accountId, loanId, tradeId, updatedAt, deletedAt, syncStatus',
+      accountTrades:
+        'id, chainId, operationId, outgoingAccountId, incomingAccountId, tradedAt, updatedAt, deletedAt, syncStatus',
+      openingBalances:
+        'id, effectiveAt, convertedFromId, operationId, updatedAt, deletedAt, syncStatus',
+      syncConflicts: 'id, entityType, entityId, detectedAt',
+      settings: 'key',
+    });
   }
 }
 
@@ -196,6 +215,7 @@ export async function clearUserDatabase(userId: string): Promise<void> {
         instance.loanRepayments,
         instance.accountFundingAllocations,
         instance.accountTrades,
+        instance.openingBalances,
         instance.syncConflicts,
         instance.settings,
       ],
@@ -207,6 +227,7 @@ export async function clearUserDatabase(userId: string): Promise<void> {
         await instance.loanRepayments.clear();
         await instance.accountFundingAllocations.clear();
         await instance.accountTrades.clear();
+        await instance.openingBalances.clear();
         await instance.syncConflicts.clear();
         await instance.settings.clear();
       },
@@ -1323,6 +1344,275 @@ export async function updateOtherIncome(
   };
   await database.otherIncomes.put(updated);
   return updated;
+}
+
+export interface SaveOpeningBalanceInput {
+  amountMinor: number;
+  effectiveAt: string;
+  remark?: string;
+}
+
+export interface UpdateOpeningBalanceInput {
+  id: string;
+  amountMinor: number;
+  effectiveAt: string;
+  remark?: string;
+}
+
+export interface ConvertToOpeningBalanceInput {
+  sourceType: 'income' | 'expense';
+  sourceId: string;
+  amountMinor: number;
+  effectiveAt: string;
+  remark?: string;
+}
+
+function assertSignedSafeMinor(amountMinor: number, label = 'Amount'): number {
+  if (!Number.isSafeInteger(amountMinor)) {
+    throw new Error(`${label} must be a valid integer amount.`);
+  }
+  return amountMinor;
+}
+
+export async function createOpeningBalance(
+  input: SaveOpeningBalanceInput,
+  database: EvannFinanceDB = getActiveDatabase(),
+): Promise<OpeningBalance> {
+  const amountMinor = assertSignedSafeMinor(input.amountMinor, 'Opening balance amount');
+  const effectiveAt = assertIsoDate(input.effectiveAt, 'Effective date');
+  const remark = typeof input.remark === 'string' ? input.remark.trim() : '';
+
+  return database.transaction('rw', [database.openingBalances], async () => {
+    const existingActive = await database.openingBalances
+      .filter((o) => !o.deletedAt)
+      .first();
+    if (existingActive) {
+      throw new Error(
+        'An active opening balance already exists. Edit the existing opening balance instead of creating a duplicate.',
+      );
+    }
+
+    const now = new Date().toISOString();
+    const record: OpeningBalance = {
+      id: generateRecordId(),
+      amountMinor,
+      effectiveAt,
+      remark,
+      operationId: generateRecordId(),
+      convertedFromType: null,
+      convertedFromId: null,
+      conversionReversedAt: null,
+      createdAt: now,
+      updatedAt: now,
+      deletedAt: null,
+      version: 1,
+      syncStatus: 'pending',
+      lastSyncedAt: null,
+      serverVersion: null,
+    };
+    await database.openingBalances.add(record);
+    return record;
+  });
+}
+
+export async function updateOpeningBalance(
+  input: UpdateOpeningBalanceInput,
+  database: EvannFinanceDB = getActiveDatabase(),
+): Promise<OpeningBalance> {
+  const amountMinor = assertSignedSafeMinor(input.amountMinor, 'Opening balance amount');
+  const effectiveAt = assertIsoDate(input.effectiveAt, 'Effective date');
+  const remark = typeof input.remark === 'string' ? input.remark.trim() : '';
+
+  return database.transaction('rw', [database.openingBalances], async () => {
+    const existing = await database.openingBalances.get(input.id);
+    if (!existing || existing.deletedAt) {
+      throw new Error('Opening balance record not found.');
+    }
+
+    const now = new Date().toISOString();
+    const updated: OpeningBalance = {
+      ...existing,
+      amountMinor,
+      effectiveAt,
+      remark,
+      operationId: generateRecordId(),
+      updatedAt: now,
+      version: existing.version + 1,
+      syncStatus: 'pending',
+    };
+    await database.openingBalances.put(updated);
+    return updated;
+  });
+}
+
+export async function deleteOpeningBalance(
+  id: string,
+  database: EvannFinanceDB = getActiveDatabase(),
+): Promise<void> {
+  await database.transaction('rw', [database.openingBalances], async () => {
+    const existing = await database.openingBalances.get(id);
+    if (!existing || existing.deletedAt) return;
+
+    const now = new Date().toISOString();
+    await database.openingBalances.put({
+      ...existing,
+      operationId: generateRecordId(),
+      conversionReversedAt: null,
+      deletedAt: now,
+      updatedAt: now,
+      version: existing.version + 1,
+      syncStatus: 'pending',
+    });
+  });
+}
+
+/**
+ * Safely reverses an opening balance that was converted from an Other Income or Expense,
+ * soft-deleting the opening balance and explicitly restoring the original source record
+ * inside one atomic transaction without double-counting.
+ */
+export async function reverseOpeningBalanceConversion(
+  id: string,
+  database: EvannFinanceDB = getActiveDatabase(),
+): Promise<{
+  openingBalance: OpeningBalance;
+  restoredSourceType: 'income' | 'expense';
+  restoredSourceId: string;
+}> {
+  return database.transaction(
+    'rw',
+    [database.openingBalances, database.otherIncomes, database.expenses],
+    async () => {
+      const existing = await database.openingBalances.get(id);
+      if (!existing || existing.deletedAt) {
+        throw new Error('Opening balance record not found or already removed.');
+      }
+      if (!existing.convertedFromType || !existing.convertedFromId) {
+        throw new Error(
+          'Only opening balances converted from an existing record can be reversed.',
+        );
+      }
+
+      const now = new Date().toISOString();
+      const updatedOb: OpeningBalance = {
+        ...existing,
+        operationId: generateRecordId(),
+        deletedAt: now,
+        conversionReversedAt: now,
+        updatedAt: now,
+        version: existing.version + 1,
+        syncStatus: 'pending',
+      };
+      await database.openingBalances.put(updatedOb);
+
+      if (existing.convertedFromType === 'income') {
+        const src = await database.otherIncomes.get(existing.convertedFromId);
+        if (!src) {
+          throw new Error('Original income record could not be located locally.');
+        }
+        await database.otherIncomes.put({
+          ...src,
+          deletedAt: null,
+          updatedAt: now,
+          version: src.version + 1,
+          syncStatus: 'pending',
+        });
+      } else {
+        const src = await database.expenses.get(existing.convertedFromId);
+        if (!src) {
+          throw new Error('Original expense record could not be located locally.');
+        }
+        await database.expenses.put({
+          ...src,
+          deletedAt: null,
+          updatedAt: now,
+          version: src.version + 1,
+          syncStatus: 'pending',
+        });
+      }
+
+      return {
+        openingBalance: updatedOb,
+        restoredSourceType: existing.convertedFromType,
+        restoredSourceId: existing.convertedFromId,
+      };
+    },
+  );
+}
+
+export async function convertRecordToOpeningBalance(
+  input: ConvertToOpeningBalanceInput,
+  database: EvannFinanceDB = getActiveDatabase(),
+): Promise<OpeningBalance> {
+  const amountMinor = assertSignedSafeMinor(input.amountMinor, 'Opening balance amount');
+  const effectiveAt = assertIsoDate(input.effectiveAt, 'Effective date');
+  const trimmedRemark = typeof input.remark === 'string' ? input.remark.trim() : '';
+
+  return database.transaction(
+    'rw',
+    [database.openingBalances, database.otherIncomes, database.expenses],
+    async () => {
+      const existingActive = await database.openingBalances
+        .filter((o) => !o.deletedAt)
+        .first();
+      if (existingActive) {
+        throw new Error(
+          'An active opening balance already exists. Delete or edit it before converting another record.',
+        );
+      }
+
+      const now = new Date().toISOString();
+      let sourceRemark = '';
+
+      if (input.sourceType === 'income') {
+        const source = await database.otherIncomes.get(input.sourceId);
+        if (!source || source.deletedAt) {
+          throw new Error('Selected income record not found or already deleted.');
+        }
+        sourceRemark = source.remark;
+        await database.otherIncomes.put({
+          ...source,
+          deletedAt: now,
+          updatedAt: now,
+          version: source.version + 1,
+          syncStatus: 'pending',
+        });
+      } else {
+        const source = await database.expenses.get(input.sourceId);
+        if (!source || source.deletedAt) {
+          throw new Error('Selected expense record not found or already deleted.');
+        }
+        sourceRemark = source.remark;
+        await database.expenses.put({
+          ...source,
+          deletedAt: now,
+          updatedAt: now,
+          version: source.version + 1,
+          syncStatus: 'pending',
+        });
+      }
+
+      const record: OpeningBalance = {
+        id: generateRecordId(),
+        amountMinor,
+        effectiveAt,
+        remark: trimmedRemark || sourceRemark,
+        operationId: generateRecordId(),
+        convertedFromType: input.sourceType,
+        convertedFromId: input.sourceId,
+        conversionReversedAt: null,
+        createdAt: now,
+        updatedAt: now,
+        deletedAt: null,
+        version: 1,
+        syncStatus: 'pending',
+        lastSyncedAt: null,
+        serverVersion: null,
+      };
+      await database.openingBalances.add(record);
+      return record;
+    },
+  );
 }
 
 export async function deleteOtherIncome(

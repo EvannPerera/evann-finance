@@ -46,6 +46,7 @@ export function QuickForms() {
     setHasUnsavedChanges,
     loanSummaries,
     accountFundingAllocations,
+    activeOpeningBalance,
   } = useFinance();
 
   const [lenderName, setLenderName] = useState('');
@@ -81,7 +82,8 @@ export function QuickForms() {
       !modal ||
       modal.type === 'settings' ||
       modal.type === 'trade_account' ||
-      modal.type === 'trade_history'
+      modal.type === 'trade_history' ||
+      modal.type === 'opening_balance'
     ) {
       setHasUnsavedChanges(false);
       return;
@@ -236,7 +238,8 @@ export function QuickForms() {
     !modal ||
     modal.type === 'settings' ||
     modal.type === 'trade_account' ||
-    modal.type === 'trade_history'
+    modal.type === 'trade_history' ||
+    modal.type === 'opening_balance'
   ) {
     return null;
   }
@@ -554,7 +557,10 @@ export function QuickForms() {
   };
 
   const titleMap: Record<
-    Exclude<typeof modal.type, 'settings' | 'trade_account' | 'trade_history'>,
+    Exclude<
+      typeof modal.type,
+      'settings' | 'trade_account' | 'trade_history' | 'opening_balance'
+    >,
     string
   > = {
     buy_account: 'Buy CODM Account',
@@ -1496,6 +1502,50 @@ export function QuickForms() {
                   />
                 </div>
               )}
+            </div>
+          )}
+
+          {(modal.type === 'edit_income' || modal.type === 'edit_expense') && (
+            <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-900/60">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 flex-1 text-xs">
+                  <p className="font-semibold text-slate-800 dark:text-slate-100">
+                    Starting Balance Carry-Over?
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {activeOpeningBalance
+                      ? 'An active opening balance already exists.'
+                      : 'Convert this entry to an opening balance so it is excluded from earned income or expenses.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={Boolean(activeOpeningBalance)}
+                  onClick={() => {
+                    setHasUnsavedChanges(false);
+                    if (modal.type === 'edit_income') {
+                      setModal({
+                        type: 'opening_balance',
+                        initialConversionSource: {
+                          sourceType: 'income',
+                          record: modal.income,
+                        },
+                      });
+                    } else if (modal.type === 'edit_expense') {
+                      setModal({
+                        type: 'opening_balance',
+                        initialConversionSource: {
+                          sourceType: 'expense',
+                          record: modal.expense,
+                        },
+                      });
+                    }
+                  }}
+                  className="min-h-[38px] shrink-0 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-500/20 disabled:opacity-50 dark:text-emerald-300"
+                >
+                  Convert to Opening Balance
+                </button>
+              </div>
             </div>
           )}
 
